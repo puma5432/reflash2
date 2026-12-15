@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
 import pytest
 
 from ssf2_rl.protocol.binary import BINARY_CHAR, BINARY_PREFIX, decode_binary_state
@@ -77,6 +78,16 @@ def test_fast_replay_complete_waits_for_its_matching_request() -> None:
     assert reply["advanced"] == 12
     assert reply["done"] == 1
     assert bridge.drain_events() == [{"type": "fast_replay_complete", "request": 2, "advanced": 256, "done": 0}]
+
+
+def test_send_input_accepts_a_numpy_integer_mask() -> None:
+    bridge = SSF2Bridge()
+    messages: list[dict] = []
+    bridge._send = lambda message: messages.append(message)  # type: ignore[method-assign]
+
+    bridge.send_input(1, np.int64(32))
+
+    assert messages == [{"type": "input", "player": 1, "bits": 32}]
 
 
 @pytest.mark.parametrize("max_frames", [0, -1, 4097, True, 1.5])

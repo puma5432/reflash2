@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 from collections import deque
+from numbers import Integral
 from typing import Any, Optional
 from .binary import BINARY_HEADER, BINARY_MAGIC, EPISODE_HEADER, EPISODE_MAGIC, MAX_BINARY_PAYLOAD, MAX_EPISODE_PAYLOAD, decode_binary_state, decode_episode
 
@@ -273,7 +274,9 @@ class SSF2Bridge:
         return request
 
     def send_input(self, player: int, bits: int) -> None:
-        if not isinstance(bits, int) or bits < 0 or bits >> 22: raise BridgeError(f"invalid controls mask: {bits!r}")
+        if not isinstance(bits, Integral): raise BridgeError(f"invalid controls mask: {bits!r}")
+        bits = int(bits)
+        if bits < 0 or bits >> 22: raise BridgeError(f"invalid controls mask: {bits!r}")
         self._send({"type": "input", "player": int(player), "bits": bits})
     def takeover(self, player: int) -> None: self._send({"type": "takeover", "player": int(player)})
     def set_overlay(self, player: int) -> None:

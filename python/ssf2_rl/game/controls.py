@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+# TODO: move to /policy/actions.py ?
 NOOP = 0
 START = 1 << 3
 TAUNT = 1 << 2
