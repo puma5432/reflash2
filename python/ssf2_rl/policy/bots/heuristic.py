@@ -1,7 +1,7 @@
 """Small deterministic heuristic bots."""
 
-from ..actions import ACTION_MASKS, action_index
 from ..observation import pick_chars
+from ...game.controls import LEFT, NOOP, RIGHT
 from ...game.players import CharLike
 from .base import Bot
 
@@ -21,4 +21,6 @@ class FollowBot(Bot):
         if me is None or opponent is None:
             return super().act(state, me_id)
         dx = opponent["x"] - me["x"]
-        return 0 if abs(dx) < self.deadzone else ACTION_MASKS[action_index("right" if dx > 0 else "left")]
+        if abs(dx) < self.deadzone:
+            return NOOP
+        return RIGHT if dx > 0 else LEFT

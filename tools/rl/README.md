@@ -50,3 +50,66 @@ These commands require the appropriate game state described by each CLI:
 ```
 
 The replay command uses its configured `.ssfrec` path. The other commands require a live bridge connection.
+
+## Bot inputs
+
+`PolicyBot` callbacks return a native integer controls mask, not a preset name
+or index. Combine inputs with bitwise OR, for example `RIGHT | JUMP | ATTACK`.
+`START` (pause) is not accepted from a policy. Direct Gym actions still use a
+22-element binary vector in native bit order; leave the `START` position at
+zero when driving it from a learned policy.
+
+## Marth vs. Lloyd behavioral cloning baseline
+
+With the `rl` extra installed and the research build available, pass two
+different Marth vs. Lloyd replays from the same stage. The first is for
+training; the whole second replay is held out. The script selects Marth's
+slot, checks replay timing, and trains on 19 next-tick controls (no pause).
+`JUMP`, `JUMP2`, and `JUMP3` share a label: any of the three turns it on, and
+the policy emits the native `JUMP` bit. `TAP_JUMP` stays separate. Existing
+21-output checkpoints still play with their original bindings.
+It prints per-input precision and recall and compares against repeating the
+previous saved input, a baseline with access to the demonstrator's last input.
+Repeat `--extra-train MATCH.ssfrec` to add more training replays. The report
+also scores new presses separately: a bit must be off at the current saved
+tick and on at the next tick. A held input does not count as a new press.
+Pass `--mixed-opponents` to pool two-player Marth replays across opponents
+and stages. Keep a separate Marth vs. Lloyd replay for evaluation; live
+playback uses its stage and a Lloyd CPU.
+
+```sh
+.venv/bin/python tools/rl/scripts/behavioral_clone.py train TRAIN.ssfrec HOLDOUT.ssfrec marth-lloyd.pt
+.venv/bin/python tools/rl/scripts/behavioral_clone.py play marth-lloyd.pt --visible
+```
+
+Add `--cache-dir ~/.cache/ssf2-bc` to `train` to save validated replay
+examples and reuse them across runs. Keep passing the original replay
+paths: entries are keyed by file contents, and the holdout still cannot
+appear in training. Cache hits don't launch the game; misses are captured
+and saved. Add `--cache-only` to require all entries to exist and train
+entirely offline. The cache also reads the original pooled experiment's
+`.npz` captures from the directory you pass.
+
+Use a fresh cache directory when switching game builds if you want to
+recapture observations. Omit `--visible` for a synchronous live smoke test.
+Live playback and uncached capture take over the single research bridge
+connection.
+
+### Sequential imitation
+
+Add `--gru-epochs 8` to the same training command to use a two-layer
+256-unit GRU instead of the MLP. It shuffles batches of 32 contiguous
+80-tick windows, resets memory at each window, and masks padded tails.
+Windows never cross replay boundaries. The input is the observation and
+19 controller bits at tick t; the targets are the independent bits at t+1.
+
+```sh
+.venv/bin/python tools/rl/scripts/behavioral_clone.py train TRAIN.ssfrec HOLDOUT.ssfrec gru.pt --gru-epochs 8 --cache-dir ~/.cache/ssf2-bc --cache-only
+.venv/bin/python tools/rl/scripts/behavioral_clone.py play gru.pt --temperature 1 --seed 0 --visible
+```
+
+Offline scores use the human's previous inputs and a 50% threshold. Compare
+against repeating those inputs. Live play starts with neutral input and
+fresh memory, then feeds back the bot's own buttons throughout the match.
+The default temperature of zero thresholds predictions; positive values
+sample each button independently. The seed controls sampling, not the CPU.

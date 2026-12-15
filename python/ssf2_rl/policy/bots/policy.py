@@ -1,18 +1,20 @@
 """Policy-backed bot declarations."""
 
 from __future__ import annotations
-from typing import Callable, Union
+from typing import Callable
 import numpy as np
-from ..actions import ACTION_MASKS, ACTION_NAMES
 from ..observation import build_obs
+from ...game.controls import ALL_BITS, START
 from ...game.players import CharLike
 from .base import Bot
 
-Policy = Callable[[np.ndarray], Union[int, str, np.integer]]
+Policy = Callable[[np.ndarray], int | np.integer]
 
 
 class PolicyBot(Bot):
-    def __init__(self, character: CharLike = None, policy: Policy = None, name: str = "policy") -> None:
+    """Run a policy that returns a native control mask without START."""
+
+    def __init__(self, character: CharLike = None, policy: Policy | None = None, name: str = "policy") -> None:
         super().__init__(character)
         if policy is None:
             raise ValueError("PolicyBot requires a policy=")
@@ -20,11 +22,11 @@ class PolicyBot(Bot):
 
     def act(self, state: dict, me_id: int) -> int:
         action = self._policy(build_obs(state, me_id))
-        if isinstance(action, str):
-            if action not in ACTION_NAMES:
-                raise ValueError(f"policy returned unknown action {action!r}")
-            return ACTION_MASKS[ACTION_NAMES.index(action)]
-        index = int(action)
-        if not 0 <= index < len(ACTION_MASKS):
-            raise ValueError(f"policy returned out-of-range action index {index} (valid: 0..{len(ACTION_MASKS) - 1})")
-        return ACTION_MASKS[index]
+        if isinstance(action, bool) or not isinstance(action, (int, np.integer)):
+            raise TypeError(f"policy must return an integer native controls mask, got {action!r}")
+        mask = int(action)
+        if mask & ~ALL_BITS:
+            raise ValueError(f"policy returned an invalid native controls mask: {mask:#x}")
+        if mask & START:
+            raise ValueError("policy controls mask must not include START (pause)")
+        return mask

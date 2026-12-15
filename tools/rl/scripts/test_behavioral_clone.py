@@ -1,0 +1,51 @@
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+import behavioral_clone as bc
+
+
+def test_windows_preserve_history_and_replay_boundaries():
+    def replay(n, value):
+        x = torch.full((n, bc.OBS_DIM), float(value))
+        buttons = torch.zeros(n + 1, len(bc.BITS))
+        buttons[1::2, 0] = 1
+        return x, buttons[1:], buttons[:-1].bool().numpy(), "battlefield"
+
+    x, y, valid = bc.sequence_windows([replay(81, 1), replay(2, 2)])
+    assert x.shape == (3, 80, bc.OBS_DIM + len(bc.BITS))
+    assert valid.sum(1).tolist() == [80, 1, 2]
+    assert x[:, 0, 0].tolist() == [1, 1, 2]
+    assert torch.equal(x[..., bc.OBS_DIM][valid], 1 - y[..., 0][valid])
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_gru_playback_matches_stepwise_feedback(tmp_path, temperature):
+    model = bc.GRUPolicy().eval()
+    path = tmp_path / "policy.pt"
+    torch.save(dict(architecture="gru", bits=bc.BITS.tolist(), features=bc.FEATURE_NAMES,
+                    stage="battlefield", weights=model.state_dict()), path)
+    predict, stage = bc.load_policy(path, temperature, 42)
+    assert stage == "battlefield"
+    generator = torch.Generator().manual_seed(42)
+    hidden = None
+    previous = torch.zeros(len(bc.BITS))
+    for i in range(6):
+        obs = np.full(bc.OBS_DIM, i / 10, dtype=np.float32)
+        with torch.no_grad():
+            logits, hidden = model(torch.cat((bc.features(obs), previous))[None, None], hidden)
+            scores = logits[0, 0]
+            previous = (torch.bernoulli(scores.sigmoid(), generator=generator)
+                        if temperature else (scores >= 0).float())
+        assert predict(obs) == int(bc.BITS[previous.bool().numpy()].sum())
+
+
+@pytest.mark.parametrize("bits", [bc.LEGACY_BITS, bc.BITS.tolist()])
+def test_existing_mlp_checkpoint(tmp_path, bits):
+    model = bc.make_model(len(bits))
+    path = tmp_path / "legacy.pt"
+    torch.save(dict(bits=bits, features=bc.FEATURE_NAMES, stage="battlefield",
+                    weights=model.state_dict()), path)
+    predict, _ = bc.load_policy(path)
+    obs = np.zeros(bc.OBS_DIM, dtype=np.float32)
+    assert predict(obs) == sum(bit for bit, score in zip(bits, model(bc.features(obs))) if score >= 0)

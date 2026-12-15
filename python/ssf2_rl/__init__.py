@@ -49,7 +49,6 @@ from .game.players import (
     build_match_config,
     describe_matchup,
 )
-from .policy import ACTION_TABLE, ACTION_NAMES, ACTION_MASKS, action_index
 from .policy.bots import Agent, Bot, FollowBot, PolicyBot, ScriptedBot, ZeroBot
 from .policy.observation import (
     CHAR_FEATURES,
@@ -123,10 +122,6 @@ __all__ = [
     "PolicyBot",
     "ScriptedBot",
     "ZeroBot",
-    "ACTION_TABLE",
-    "ACTION_NAMES",
-    "ACTION_MASKS",
-    "action_index",
     "CHAR_FEATURES",
     "OBS_DIM",
     "build_obs",

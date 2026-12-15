@@ -11,7 +11,7 @@ from ..data.episode import Episode
 from ..game.catalog import Character, Stage
 from ..game.launcher import ensure_game_running
 from ..game.players import CPU, Human, Player, build_match_config, describe_matchup
-from ..policy.actions import ACTION_MASKS, ACTION_TABLE
+from ..policy.actions import ACTION_DIM
 from ..policy.bots.base import Agent, Bot
 from ..policy.observation import OBS_DIM, build_obs, pick_chars
 from ..policy.reward import reward_delta
@@ -67,8 +67,8 @@ class SSF2Env(gym.Env):
         self.observation_space = spaces.Box(-1., 1., (OBS_DIM,), dtype=np.float32);
         #TODO: instead of having everything be normalized to -1,1, what if you didn't normalize them? How would
         # that change the process of learning?
-        self.action_space = spaces.Discrete(len(ACTION_TABLE))
-        #TODO: ^ change so action space is the actual 22-bit mask, except without the ability to pause the game
+
+        self.action_space = spaces.MultiBinary(ACTION_DIM)
 
     def _connect(self) -> SSF2Bridge:
         if self._bridge is None:
@@ -90,7 +90,8 @@ class SSF2Env(gym.Env):
 
         super().reset(seed=seed)
         if players is not None:
-            validate_players(players, self.agent_player); self.players = players
+            validate_players(players, self.agent_player);
+            self.players = players
         if stage is not None:
             self.stage = stage
         if render_controls is not None:
@@ -104,7 +105,41 @@ class SSF2Env(gym.Env):
                 declaration.on_match_start(state)
         return self._obs(state), self._info(state)
 
-    def step(self, action: Optional[Union[int, dict[int, int]]] = None):
+    @staticmethod
+    def _action_mask(action: object) -> int:
+        """Convert one Gymnasium ``MultiBinary`` action into a controls mask."""
+        bits = np.asarray(action)
+        if bits.shape != (ACTION_DIM,):
+            raise ValueError(f"action must have shape ({ACTION_DIM},), got {bits.shape}")
+        if not (np.issubdtype(bits.dtype, np.bool_) or np.issubdtype(bits.dtype, np.integer)):
+            raise ValueError("action must contain boolean or integer binary values")
+        if not np.all((bits == 0) | (bits == 1)):
+            raise ValueError("action values must be 0 or 1")
+        return sum(1 << int(index) for index in np.flatnonzero(bits))
+
+    def _resolve_masks(self,
+                       state: dict,
+                       action: Optional[Union[np.ndarray, dict[int, np.ndarray]]] = None) -> dict[int, int]:
+        """Resolve external actions and autonomous bots into native controls masks."""
+        if isinstance(action, dict):
+            unmanaged = set(action) - {player_id for player_id, player in self.players.items() if isinstance(player, Bot)}
+            if unmanaged:
+                raise ValueError(f"cannot override game-controlled player slots: {sorted(unmanaged)}")
+
+        masks = {}
+        for player_id, declaration in self.players.items():
+            if not isinstance(declaration, Bot):
+                continue
+            if isinstance(action, dict) and player_id in action:
+                mask = self._action_mask(action[player_id])
+            elif player_id == self.agent_player and action is not None:
+                mask = self._action_mask(action)
+            else:
+                mask = int(declaration.act(state, player_id))
+            masks[player_id] = mask
+        return masks
+
+    def step(self, action: Optional[Union[np.ndarray, dict[int, np.ndarray]]] = None):
         started = perf_counter();
         bridge = self._connect();
         prev = self._last_state
@@ -112,18 +147,10 @@ class SSF2Env(gym.Env):
             raise BridgeError("call reset() before step()")
         if self.lockstep and not self._lockstep_paused:
             raise BridgeError("lockstep environment is not paused; call reset()")
-        masks = {}
-        for player_id, declaration in self.players.items():
-            if not isinstance(declaration, Bot):
-                continue
-            if isinstance(action, dict) and player_id in action:
-                mask = ACTION_MASKS[int(action[player_id]) % len(ACTION_MASKS)]
-            elif player_id == self.agent_player and action is not None:
-                mask = ACTION_MASKS[int(action) % len(ACTION_MASKS)]
-            else:
-                mask = int(declaration.act(prev, player_id))
-            masks[player_id] = mask;
+        masks = self._resolve_masks(prev, action)
+        for player_id, mask in masks.items():
             bridge.send_input(player_id, mask)
+
         self._last_masks = masks
         if self.lockstep:
             request = bridge.step_frame_sync() if self.lockstep_mode == "synchronous" else bridge.step_frame();
@@ -157,10 +184,16 @@ class SSF2Env(gym.Env):
         while frames is None or count < frames:
             previous = self._last_state; _, _, terminated, truncated, _ = self.step()
             if record:
-                for player_id in slots: trajectory[player_id].append({"state": previous, "obs": build_obs(previous, player_id), "mask": self._last_masks.get(player_id, 0), "reward": reward_delta(previous, self._last_state, player_id, self.ko_bonus)})
+                for player_id in slots:
+                    trajectory[player_id].append({
+                        "state": previous,
+                        "obs": build_obs(previous, player_id),
+                        "mask": self._last_masks.get(player_id, 0),
+                        "reward": reward_delta(previous, self._last_state, player_id, self.ko_bonus)})
             count += 1
             if (terminated or truncated) and until_done: break
-        print(f"run(): {count} frames, {self._dropped_frames} dropped"); return trajectory
+        print(f"run(): {count} frames, {self._dropped_frames} dropped");
+        return trajectory
 
     def record_human(self,
                      player_id: int,
