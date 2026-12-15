@@ -5,6 +5,34 @@ torch = pytest.importorskip("torch")
 import behavioral_clone as bc
 
 
+def test_action_states_follow_player_perspective():
+    frame = {"chars": [{"id": 1, "state": 0}, {"id": 2, "state": 58}]}
+    assert bc.action_states(frame, 2) == (58, 0)
+    del frame["chars"][0]["state"]
+    with pytest.raises(ValueError, match="rebuild"):
+        bc.action_states(frame, 2)
+
+
+def test_both_state_embeddings_learn_and_reload(tmp_path):
+    model = bc.GRUPolicy(embed_states=True)
+    obs = np.zeros(len(bc.STATE_FEATURES), dtype=np.float32)
+    obs[-2:] = [0, 58]
+    inputs = torch.cat((bc.features(obs), torch.zeros(len(bc.BITS))))
+    logits, _ = model(inputs[None, None])
+    assert model.gru.input_size == 38 + 32 + 19
+    assert logits.shape == (1, 1, 19)
+    logits.sum().backward()
+    grad = model.state_embedding.weight.grad
+    assert grad.shape == (59, 16)
+    assert grad.abs().sum(1).nonzero().flatten().tolist() == [0, 58]
+    path = tmp_path / "states.pt"
+    torch.save(dict(architecture="gru", bits=bc.BITS.tolist(), features=bc.STATE_FEATURES,
+                    stage="battlefield", weights=model.state_dict()), path)
+    predict, _, builder = bc._load_player(path, 0.0, 0)
+    assert builder is bc.state_observation
+    assert predict(obs) == int(bc.BITS[(logits[0, 0] >= 0).numpy()].sum())
+
+
 def test_windows_preserve_history_and_replay_boundaries():
     def replay(n, value):
         x = torch.full((n, bc.OBS_DIM), float(value))

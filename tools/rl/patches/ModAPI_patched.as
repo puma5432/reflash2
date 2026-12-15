@@ -973,7 +973,8 @@ package com.mcleodgaming.ssf2.modapi
                _loc4_.writeByte(Boolean(_loc8_.CollisionObj) && Boolean(_loc8_.CollisionObj.ground) ? 1 : 0);
                _loc4_.writeShort(_loc8_.JumpCount);
                _loc4_.writeFloat(_loc8_.ShieldPower);
-               _loc4_.writeShort(_loc10_);
+               // Bits 0-4 are status flags. Zero in the upper bits means legacy/no state.
+               _loc4_.writeShort(_loc10_ | ((int(_loc8_.State) + 1) << 5));
                _loc4_.writeFloat(_loc9_ != null ? _loc8_.getExecTime() : 0);
                _loc4_.writeInt(_loc8_.getControlBitsAPI(false));
             }
@@ -1045,7 +1046,7 @@ package com.mcleodgaming.ssf2.modapi
                _loc1_.writeByte(Boolean(_loc5_.CollisionObj) && Boolean(_loc5_.CollisionObj.ground) ? 1 : 0);
                _loc1_.writeShort(_loc5_.JumpCount);
                _loc1_.writeFloat(_loc5_.ShieldPower);
-               _loc1_.writeShort(_loc7_);
+               _loc1_.writeShort(_loc7_ | ((int(_loc5_.State) + 1) << 5));
                _loc1_.writeFloat(_loc6_ != null ? _loc5_.getExecTime() : 0);
                _loc1_.writeInt(_loc5_.getControlBitsAPI(false));
             }
@@ -1499,6 +1500,7 @@ package com.mcleodgaming.ssf2.modapi
                   "shielding":_loc4_.Shielding ? 1 : 0,
                   "hitstun":_loc4_.isHitStunOrParalysis() ? 1 : 0,
                   "atkFrame":_loc5_ != null ? 1 : 0,
+                  "state":_loc4_.State,
                   "atkExec":_loc5_ != null ? _loc4_.getExecTime() : 0,
                   "hanging":_loc4_.Hanging ? 1 : 0,
                   "dead":_loc4_.Dead ? 1 : 0,

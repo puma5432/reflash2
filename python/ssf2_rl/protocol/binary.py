@@ -17,6 +17,7 @@ MAX_EPISODE_PAYLOAD = 64 * 1024 * 1024
 def _character(record: tuple, names: dict[int, str]) -> dict:
     player_id, x, y, nxs, nys, facing, damage, stocks, ground, jump_count, shield_power, flags, atk_exec, controls = record
     return {"id": player_id,
+            **({"state": (flags >> 5) - 1} if flags >> 5 else {}),
             "name": names.get(player_id, f"P{player_id}"),
             "x": x, "y": y, "nxs": nxs, "nys": nys,
             "facing": facing, "damage": damage,

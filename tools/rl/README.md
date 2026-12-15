@@ -113,3 +113,19 @@ against repeating those inputs. Live play starts with neutral input and
 fresh memory, then feeds back the bot's own buttons throughout the match.
 The default temperature of zero thresholds predictions; positive values
 sample each button independently. The seed controls sampling, not the CPU.
+
+### Fighter action states
+
+Use `--embed-states` with `--gru-epochs` to learn a shared 59-by-16
+embedding table for the engine's `CState` IDs. The GRU receives 38 existing
+features, 16 learned values for each fighter (self first), and 19 previous
+buttons. These are broad states such as running or attacking, not individual
+move names. The controller outputs do not change.
+
+Rebuild with `bash tools/rl/scripts/build_research_swf.sh` and restart the
+research game before first capture. The binary bridge stores `state + 1`
+above the five status bits; zero in the upper bits indicates a legacy capture.
+Run without `--cache-only` once: the old observations lack these IDs.
+The new `v1-states/` cache stores raw IDs, not learned vectors, and can be
+reused for subsequent runs. Playback selects the observation layout from
+the checkpoint. Without `--embed-states`, the original workflow is unchanged.

@@ -16,7 +16,7 @@ from torch import nn
 
 from ssf2_rl import CPU, SSF2Env, SSFRec, PolicyBot, stop_game
 from ssf2_rl.game.controls import ALL_BITS, JUMP, JUMP2, JUMP3, START, bit_name_map, describe_mask
-from ssf2_rl.policy.observation import OBS_DIM, obs_feature_names
+from ssf2_rl.policy.observation import OBS_DIM, build_obs, obs_feature_names, pick_chars
 
 BIT_NAMES = bit_name_map()
 LEGACY_BITS = sorted(BIT_NAMES.keys() - {START})
@@ -28,6 +28,9 @@ GAMEPLAY_COLUMNS = np.asarray([BIT_NAMES[bit] not in {"TAP_JUMP", "AUTO_DASH", "
                                for bit in BITS])
 # Bump when capture, feature encoding, or label alignment changes.
 CACHE_VERSION = 1
+STATE_FEATURES = [*FEATURE_NAMES, "me_state", "opp_state"]
+STATE_COUNT = 59  # CState.IDLE through CState.LOCKED
+EMBED_DIM = 16
 ReplayPairs = tuple[torch.Tensor, torch.Tensor, np.ndarray, str]
 
 
@@ -42,7 +45,22 @@ def encode_inputs(saved: np.ndarray) -> np.ndarray:
     return (saved[:, None] & LABEL_MASKS) != 0
 
 
-def collect(env: SSF2Env, path: Path) -> ReplayPairs:
+def action_states(frame: dict, player_id: int) -> tuple[int, int]:
+    me, opponent = pick_chars(frame, player_id)
+    if me is None or opponent is None or "state" not in me or "state" not in opponent:
+        raise ValueError("Missing fighter action states; rebuild and restart the research SWF")
+    states = me["state"], opponent["state"]
+    if any(type(s) is not int or not 0 <= s < STATE_COUNT for s in states):
+        raise ValueError(f"Invalid CState IDs: {states}")
+    return states
+
+
+def state_observation(frame: dict, player_id: int) -> np.ndarray:
+    ids = np.asarray(action_states(frame, player_id), dtype=np.float32)
+    return np.concatenate((build_obs(frame, player_id), ids))
+
+
+def collect(env: SSF2Env, path: Path, *, embed_states: bool = False) -> ReplayPairs:
     replay = SSFRec.from_path(path)
     if len(replay.characters) != 2 or replay.characters.count("marth") != 1:
         raise ValueError(f"{path.name}: expected a two-player replay with one Marth")
@@ -58,6 +76,9 @@ def collect(env: SSF2Env, path: Path) -> ReplayPairs:
     if len(episode) != len(saved):
         raise ValueError(f"{path.name}: expected {len(saved)} ticks, captured {len(episode)}")
     obs, captured = episode.to_bc_dataset(slot + 1)
+    if embed_states:
+        ids = np.asarray([action_states(row, slot + 1) for row in episode.frames], dtype=np.float32)
+        obs = np.concatenate((obs, ids), axis=1)
     if not np.isfinite(obs).all():
         raise ValueError(f"{path.name}: non-finite observations")
     changes = np.flatnonzero((saved[1:-1] != saved[:-2]) | (saved[1:-1] != saved[2:])) + 1
@@ -74,18 +95,23 @@ def collect(env: SSF2Env, path: Path) -> ReplayPairs:
     return features(obs[:-1]), torch.from_numpy(labels[1:].astype(np.float32)), labels[:-1], stage
 
 
-def load_capture(path: Path, replay: SSFRec) -> ReplayPairs:
+def load_capture(path: Path, replay: SSFRec, *, embed_states: bool = False) -> ReplayPairs:
     try:
         with np.load(path, allow_pickle=False) as data:
             x, y, previous = data["x"], data["y"], data["previous"]
             stage = data["stage"].item()
             n = replay.frame_count - 1
-            if (n < 2 or x.shape != (n, OBS_DIM) or y.shape != (n, len(BITS))
+            width = len(STATE_FEATURES) if embed_states else OBS_DIM
+            if (n < 2 or x.shape != (n, width) or y.shape != (n, len(BITS))
                     or previous.shape != y.shape or x.dtype != np.float32
                     or y.dtype != np.float32 or previous.dtype != np.bool_
                     or not np.isfinite(x).all() or not np.all((y == 0) | (y == 1))
                     or not isinstance(stage, str) or stage != replay.match_settings.stage):
                 raise ValueError("unexpected shapes, values, or stage")
+            if embed_states:
+                ids = x[:, OBS_DIM:]
+                if not np.all((ids >= 0) & (ids < STATE_COUNT) & (ids == np.floor(ids))):
+                    raise ValueError("invalid cached CState IDs")
     except (OSError, EOFError, BadZipFile, KeyError, ValueError, TypeError) as exc:
         raise ValueError(f"{path}: invalid replay cache; remove it and recapture ({exc})") from exc
     return torch.from_numpy(x), torch.from_numpy(y), previous, stage
@@ -151,13 +177,19 @@ def ratio(numerator: int, denominator: int, spec: str = ".1%") -> str:
 
 
 class GRUPolicy(nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, embed_states: bool = False) -> None:
         super().__init__()
-        self.gru = nn.GRU(OBS_DIM + len(BITS), 256, num_layers=2, batch_first=True)
+        self.state_embedding = nn.Embedding(STATE_COUNT, EMBED_DIM) if embed_states else None
+        width = OBS_DIM + len(BITS) + (2 * EMBED_DIM if embed_states else 0)
+        self.gru = nn.GRU(width, 256, num_layers=2, batch_first=True)
         self.head = nn.Linear(256, len(BITS))
 
     def forward(self, inputs: torch.Tensor, hidden: torch.Tensor | None = None
                 ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.state_embedding is not None:
+            obs, ids, buttons = inputs.split([OBS_DIM, 2, len(BITS)], dim=-1)
+            embedded = self.state_embedding(ids.long()).flatten(-2)
+            inputs = torch.cat((obs, embedded, buttons), dim=-1)
         outputs, hidden = self.gru(inputs, hidden)
         return self.head(outputs), hidden
 
@@ -181,7 +213,8 @@ def sequence_windows(training: list[ReplayPairs], length: int = 80
 def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: list[str],
               holdout_name: str, checkpoint: Path, epochs: int) -> None:
     inputs, targets, valid = sequence_windows(training)
-    model = GRUPolicy()
+    embed_states = training[0][0].shape[1] == len(STATE_FEATURES)
+    model = GRUPolicy(embed_states)
     optimizer = torch.optim.Adam(model.parameters(), lr=0.0003)
     loss_fn = nn.BCEWithLogitsLoss()
     count = int(valid.sum())
@@ -206,14 +239,18 @@ def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: li
         print("Holdout with human input history, deterministic threshold:")
         compare((logits[0] >= 0).numpy(), holdout[2], holdout[1].numpy().astype(bool))
     torch.save({"architecture": "gru", "epochs": epochs, "weights": model.state_dict(),
-                "features": FEATURE_NAMES, "bits": BITS.tolist(), "stage": holdout[3],
+                "features": STATE_FEATURES if embed_states else FEATURE_NAMES,
+                "bits": BITS.tolist(), "stage": holdout[3],
                 "train_replays": train_names, "holdout_replay": holdout_name}, checkpoint)
     print(f"Saved {checkpoint}")
 
 
 def train(train_paths: list[Path], test_path: Path, checkpoint: Path, *,
           mixed_opponents: bool = False, cache_dir: Path | None = None,
-          cache_only: bool = False, gru_epochs: int | None = None) -> None:
+          cache_only: bool = False, gru_epochs: int | None = None,
+          embed_states: bool = False) -> None:
+    if embed_states and gru_epochs is None:
+        raise ValueError("--embed-states requires --gru-epochs")
     if gru_epochs is not None and gru_epochs < 1:
         raise ValueError("GRU epochs must be positive")
     if cache_only and cache_dir is None:
@@ -235,11 +272,12 @@ def train(train_paths: list[Path], test_path: Path, checkpoint: Path, *,
             raise ValueError(f"{path.name}: use --mixed-opponents to train against other characters")
         target = hit = None
         if cache_dir is not None:
-            target = cache_dir / f"v{CACHE_VERSION}" / f"{digest}.npz"
+            version = f"v{CACHE_VERSION}-states" if embed_states else f"v{CACHE_VERSION}"
+            target = cache_dir / version / f"{digest}.npz"
             legacy = cache_dir / target.name
             if target.is_file():
                 hit = target
-            elif CACHE_VERSION == 1 and legacy.is_file():
+            elif not embed_states and CACHE_VERSION == 1 and legacy.is_file():
                 # The pooled experiment stored v1 captures directly in the cache root.
                 hit = legacy
             if cache_only and hit is None:
@@ -256,12 +294,12 @@ def train(train_paths: list[Path], test_path: Path, checkpoint: Path, *,
     try:
         for path, replay, target, hit in captures[1:] + captures[:1]:
             if hit is not None:
-                pairs = load_capture(hit, replay)
+                pairs = load_capture(hit, replay, embed_states=embed_states)
                 print(f"{path.name}: {len(pairs[0]):,} pairs (cache hit)")
             else:
                 if env is None:
                     env = SSF2Env(step_timeout=10)
-                pairs = collect(env, path)
+                pairs = collect(env, path, embed_states=embed_states)
                 if target is not None:
                     save_capture(target, pairs)
             datasets.append(pairs)
@@ -309,16 +347,22 @@ def train_collected(
 
 
 def load_policy(checkpoint: Path, temperature: float = 0.0, seed: int = 0):
+    policy, stage, _ = _load_player(checkpoint, temperature, seed)
+    return policy, stage
+
+
+def _load_player(checkpoint: Path, temperature: float, seed: int):
     if not np.isfinite(temperature) or temperature < 0:
         raise ValueError("Temperature must be finite and nonnegative")
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    if saved["bits"] not in (BITS.tolist(), LEGACY_BITS) or saved["features"] != FEATURE_NAMES:
+    embed_states = saved["features"] == STATE_FEATURES
+    if saved["bits"] not in (BITS.tolist(), LEGACY_BITS) or not (embed_states or saved["features"] == FEATURE_NAMES):
         raise ValueError("Checkpoint uses an unsupported action or observation layout")
     output_bits = np.asarray(saved["bits"], dtype=np.int64)
     architecture = saved.get("architecture", "mlp")
     if architecture == "gru" and saved["bits"] == BITS.tolist():
-        model = GRUPolicy()
-    elif architecture == "mlp":
+        model = GRUPolicy(embed_states)
+    elif architecture == "mlp" and not embed_states:
         model = make_model(len(output_bits))
     else:
         raise ValueError("Unsupported checkpoint architecture or button layout")
@@ -343,12 +387,12 @@ def load_policy(checkpoint: Path, temperature: float = 0.0, seed: int = 0):
             previous = (logits >= 0).float()
         return int(output_bits[previous.bool().numpy()].sum())
 
-    return policy, saved["stage"]
+    return policy, saved["stage"], state_observation if embed_states else build_obs
 
 
 def play(checkpoint: Path, max_ticks: int, cpu_level: int, visible: bool,
          temperature: float = 0.0, seed: int = 0) -> None:
-    predict, stage = load_policy(checkpoint, temperature, seed)
+    predict, stage, builder = _load_player(checkpoint, temperature, seed)
     masks: Counter[int] = Counter()
 
     def policy(obs: np.ndarray) -> int:
@@ -356,7 +400,7 @@ def play(checkpoint: Path, max_ticks: int, cpu_level: int, visible: bool,
         masks[mask] += 1
         return mask
 
-    env = SSF2Env(players={1: PolicyBot("marth", policy), 2: CPU("lloyd", cpu_level)},
+    env = SSF2Env(players={1: PolicyBot("marth", policy, observation_builder=builder), 2: CPU("lloyd", cpu_level)},
                   lockstep=True, lockstep_mode="render" if visible else "synchronous",
                   stage=stage, step_timeout=10, lives=1, max_episode_frames=max_ticks)
     try:
@@ -387,6 +431,8 @@ def main() -> None:
     training.add_argument("holdout_replay", type=Path)
     training.add_argument("checkpoint", type=Path)
     training.add_argument("--gru-epochs", type=int, help="train a GRU instead of the default MLP")
+    training.add_argument("--embed-states", action="store_true",
+                          help="learn embeddings of both fighters' action states (GRU only)")
     training.add_argument("--extra-train", type=Path, action="append", default=[],
                           help="additional training replay; repeat for each match")
     training.add_argument("--mixed-opponents", action="store_true",
@@ -409,7 +455,7 @@ def main() -> None:
                 parser.error("--cache-only requires --cache-dir")
             train([args.train_replay, *args.extra_train], args.holdout_replay, args.checkpoint,
                   mixed_opponents=args.mixed_opponents, cache_dir=args.cache_dir,
-                  cache_only=args.cache_only, gru_epochs=args.gru_epochs)
+                  cache_only=args.cache_only, gru_epochs=args.gru_epochs, embed_states=args.embed_states)
         else:
             if args.max_ticks < 1:
                 parser.error("--max-ticks must be positive")

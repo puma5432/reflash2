@@ -31,6 +31,19 @@ def test_binary_step_complete_decodes_minimal_state() -> None:
     assert char["atkFrame"] == 1
     assert char["hanging"] == 1
     assert char["dead"] == 1
+    assert "state" not in char
+
+
+@pytest.mark.parametrize("state_id", [0, 9, 58])
+def test_binary_state_preserves_status_flags_and_action_state(state_id):
+    flags = ((state_id + 1) << 5) | 5
+    payload = BINARY_PREFIX.pack(7, 3, 42, 1, 0, 1, 0) + BINARY_CHAR.pack(
+        1, 0, 0, 0, 0, 1, 0, 4, 1, 2, 75, flags, 0, 0
+    )
+    event, _ = decode_binary_state(1, payload, {})
+    char = event["chars"][0]
+    assert char["state"] == state_id
+    assert (char["shielding"], char["hitstun"], char["atkFrame"]) == (1, 0, 1)
 
 
 def test_match_ready_caches_names_metadata_and_generation() -> None:

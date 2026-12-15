@@ -14,14 +14,16 @@ Policy = Callable[[np.ndarray], int | np.integer]
 class PolicyBot(Bot):
     """Run a policy that returns a native control mask without START."""
 
-    def __init__(self, character: CharLike = None, policy: Policy | None = None, name: str = "policy") -> None:
+    def __init__(self, character: CharLike = None, policy: Policy | None = None, name: str = "policy",
+                 *, observation_builder: Callable[[dict, int], np.ndarray] = build_obs) -> None:
         super().__init__(character)
         if policy is None:
             raise ValueError("PolicyBot requires a policy=")
         self._policy, self.name = policy, name
+        self._observation_builder = observation_builder
 
     def act(self, state: dict, me_id: int) -> int:
-        action = self._policy(build_obs(state, me_id))
+        action = self._policy(self._observation_builder(state, me_id))
         if isinstance(action, bool) or not isinstance(action, (int, np.integer)):
             raise TypeError(f"policy must return an integer native controls mask, got {action!r}")
         mask = int(action)
