@@ -1,12 +1,28 @@
 from __future__ import annotations
 
 import json
+import struct
+import zlib
 
 import numpy as np
 import pytest
 
-from ssf2_rl.protocol.binary import BINARY_CHAR, BINARY_PREFIX, decode_binary_state
+from ssf2_rl.protocol.binary import BINARY_CHAR, BINARY_PREFIX, decode_binary_state, decode_episode
 from ssf2_rl.protocol.bridge import BridgeError, SSF2Bridge
+
+
+def test_motion_records_match_across_transports() -> None:
+    char = BINARY_CHAR.pack(1, 0, 0, 0, 0, 1, 0, 4, 1, 2, 75, 32, 0, 0)
+    record = char + b"\x00\x04jump\x00\x00" + struct.pack(">i", 7)
+    payload = BINARY_PREFIX.pack(7, 3, 42, 1, 0, 1, 1) + record
+    live, _ = decode_binary_state(1, payload, {})
+    raw = struct.pack(">iBBB", 42, 1, 0, 129) + record
+    replay = decode_episode(3, 1, zlib.compress(raw), {})
+    assert live["chars"] == replay["frames"][0]["chars"]
+    fighter = live["chars"][0]
+    assert (fighter["animation"], fighter["move"], fighter["frameNum"]) == ("jump", None, 7)
+    with pytest.raises(ValueError, match="truncated"):
+        decode_binary_state(1, payload[:-1], {})
 
 
 def test_binary_step_complete_decodes_minimal_state() -> None:

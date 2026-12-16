@@ -31,6 +31,8 @@ GAME_BITS = BITS[GAMEPLAY_COLUMNS]
 SETTING_BITS = BITS[~GAMEPLAY_COLUMNS]
 CACHE_VERSION = 1
 STATE_FEATURES = [*FEATURE_NAMES, "me_state", "opp_state"]
+MOVE_FEATURES = [*STATE_FEATURES, "me_animation", "opp_animation", "me_move", "opp_move",
+                 "me_frame_num", "opp_frame_num"]
 STATE_COUNT = 59  # CState.IDLE through CState.LOCKED
 EMBED_DIM = 16
 ReplayPairs = tuple[torch.Tensor, torch.Tensor, np.ndarray, str]
@@ -120,8 +122,27 @@ def mirror_replay(pairs: ReplayPairs) -> ReplayPairs:
     return mirrored, y[:, order], previous[:, order], stage
 
 
+def motion_row(frame: dict, player_id: int) -> tuple[str, str, str, str, int, int]:
+    me, opp = pick_chars(frame, player_id)
+    if me is None or opp is None:
+        raise ValueError("Motion features require both fighters")
+    for fighter in (me, opp):
+        if not {"animation", "move", "frameNum"} <= fighter.keys():
+            raise ValueError("Missing motion data; rebuild and restart the research SWF")
+        if type(fighter["frameNum"]) is not int or fighter["frameNum"] < 0:
+            raise ValueError("Invalid animation frame")
+    return (me["animation"] or "", opp["animation"] or "", me["move"] or "",
+            opp["move"] or "", me["frameNum"], opp["frameNum"])
+
+
+def motion_ids(labels: list[str], vocab: dict[str, int], learn: bool) -> list[int]:
+    # 0 is unseen, 1 is absent (e.g. not attacking).
+    return [vocab.setdefault(label, len(vocab) + 1) if learn else vocab.get(label, 0)
+            for label in labels]
+
+
 def collect(env: SSF2Env, path: Path, *, embed_states: bool = False,
-            unclipped: bool = False) -> ReplayPairs:
+            unclipped: bool = False, motion: list[str] | None = None) -> ReplayPairs:
     replay = SSFRec.from_path(path)
     if len(replay.characters) != 2 or replay.characters.count("marth") != 1:
         raise ValueError(f"{path.name}: expected a two-player replay with one Marth")
@@ -143,6 +164,16 @@ def collect(env: SSF2Env, path: Path, *, embed_states: bool = False,
     if embed_states:
         ids = np.asarray([action_states(row, slot + 1) for row in episode.frames], dtype=np.float32)
         obs = np.concatenate((obs, ids), axis=1)
+    if motion is not None:
+        if not embed_states or motion:
+            raise ValueError("Move capture requires states and an empty replay vocabulary")
+        local = {"": 1}
+        rows = []
+        for row in episode.frames:
+            a, b, c, d, t, u = motion_row(row, slot + 1)
+            rows.append([*motion_ids([a, b, c, d], local, True), t / 60, u / 60])
+        motion.extend(local)
+        obs = np.concatenate((obs, np.asarray(rows, dtype=np.float32)), axis=1)
     if not np.isfinite(obs).all():
         raise ValueError(f"{path.name}: non-finite observations")
     changes = np.flatnonzero((saved[1:-1] != saved[:-2]) | (saved[1:-1] != saved[2:])) + 1
@@ -159,13 +190,16 @@ def collect(env: SSF2Env, path: Path, *, embed_states: bool = False,
     return features(obs[:-1]), torch.from_numpy(labels[1:].astype(np.float32)), labels[:-1], stage
 
 
-def load_capture(path: Path, replay: SSFRec, *, embed_states: bool = False) -> ReplayPairs:
+def load_capture(path: Path, replay: SSFRec, *, embed_states: bool = False,
+                 motion: list[str] | None = None) -> ReplayPairs:
     try:
         with np.load(path, allow_pickle=False) as data:
             x, y, previous = data["x"], data["y"], data["previous"]
             stage = data["stage"].item()
             n = replay.frame_count - 1
             width = len(STATE_FEATURES) if embed_states else OBS_DIM
+            if motion is not None:
+                width = len(MOVE_FEATURES)
             if (n < 2 or x.shape != (n, width) or y.shape != (n, len(BITS))
                     or previous.shape != y.shape or x.dtype != np.float32
                     or y.dtype != np.float32 or previous.dtype != np.bool_
@@ -173,21 +207,31 @@ def load_capture(path: Path, replay: SSFRec, *, embed_states: bool = False) -> R
                     or not isinstance(stage, str) or stage != replay.match_settings.stage):
                 raise ValueError("unexpected shapes, values, or stage")
             if embed_states:
-                ids = x[:, OBS_DIM:]
+                ids = x[:, OBS_DIM:OBS_DIM + 2]
                 if not np.all((ids >= 0) & (ids < STATE_COUNT) & (ids == np.floor(ids))):
                     raise ValueError("invalid cached CState IDs")
+            if motion is not None:
+                labels = data["motion"]
+                ids = x[:, -6:-2]
+                if (not embed_states or motion or labels.ndim != 1 or labels.dtype.kind != "U"
+                        or not len(labels) or labels[0] != "" or len(set(labels)) != len(labels)
+                        or not np.all((ids >= 1) & (ids <= len(labels)) & (ids == np.floor(ids)))
+                        or (x[:, -2:] < 0).any()):
+                    raise ValueError("invalid cached motion data")
+                motion.extend(labels.tolist())
     except (OSError, EOFError, BadZipFile, KeyError, ValueError, TypeError) as exc:
         raise ValueError(f"{path}: invalid replay cache; remove it and recapture ({exc})") from exc
     return torch.from_numpy(x), torch.from_numpy(y), previous, stage
 
 
-def save_capture(path: Path, pairs: ReplayPairs) -> None:
+def save_capture(path: Path, pairs: ReplayPairs, *, motion: list[str] | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     x, y, previous, stage = pairs
     with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as temp:
         pending = Path(temp.name)
         try:
-            np.savez(temp, x=x.numpy(), y=y.numpy(), previous=previous, stage=stage)
+            extra = {"motion": np.asarray(motion)} if motion is not None else {}
+            np.savez(temp, x=x.numpy(), y=y.numpy(), previous=previous, stage=stage, **extra)
             temp.close()
             pending.replace(path)
         finally:
@@ -286,10 +330,16 @@ class ButtonDependencies(nn.Module):
 
 class GRUPolicy(nn.Module):
     def __init__(self, embed_states: bool = False, *, autoregressive: bool = False,
-                 context_dim: int = 0, fixed_settings: bool = False) -> None:
+                 context_dim: int = 0, fixed_settings: bool = False, motion_size: int = 0) -> None:
         super().__init__()
         self.state_embedding = nn.Embedding(STATE_COUNT, EMBED_DIM) if embed_states else None
         width = OBS_DIM + len(BITS) + (2 * EMBED_DIM if embed_states else 0)
+        self.motion_embedding = None
+        if motion_size:
+            if not embed_states:
+                raise ValueError("Motion embeddings require action states")
+            self.motion_embedding = nn.Embedding(motion_size, EMBED_DIM, padding_idx=0)
+            width += 4 * EMBED_DIM + 2
         self.gru = nn.GRU(width + context_dim, 256, num_layers=2, batch_first=True)
         bits = GAME_BITS if fixed_settings else BITS
         self.head = nn.Linear(256, len(bits))
@@ -302,6 +352,9 @@ class GRUPolicy(nn.Module):
             ids = inputs[..., OBS_DIM:OBS_DIM + 2]
             buttons = inputs[..., OBS_DIM + 2:]
             embedded = self.state_embedding(ids.long()).flatten(-2)
+            if self.motion_embedding is not None:
+                motion = self.motion_embedding(buttons[..., :4].long()).flatten(-2)
+                buttons = torch.cat((motion, buttons[..., 4:]), dim=-1)
             inputs = torch.cat((obs, embedded, buttons), dim=-1)
         outputs, hidden = self.gru(inputs, hidden)
         return self.head(outputs), hidden
@@ -359,7 +412,8 @@ def recurrent_batches(lengths: list[int], batch_size: int = 32):
 def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: list[str],
               holdout_name: str, checkpoint: Path, epochs: int, *, autoregressive: bool = False,
               opponents: list[str] | None = None, fixed_settings: bool = False,
-              stateful: bool = False, mirror: bool = False, geometry: bool = False) -> None:
+              stateful: bool = False, mirror: bool = False, geometry: bool = False,
+              motion_vocab: dict[str, int] | None = None) -> None:
     original_count = len(training)
     if mirror:
         extra = [i for i, p in enumerate(training) if p[3] in MIRROR_STAGES]
@@ -383,7 +437,9 @@ def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: li
         profile = counts.most_common(1)[0][0]
         controller_profile(holdout)
         print(f"Fixed playback settings: {describe_mask(profile) or 'none'}")
-    embed_states = training[0][0].shape[1] == len(STATE_FEATURES)
+    embed_states = training[0][0].shape[1] in (len(STATE_FEATURES), len(MOVE_FEATURES))
+    if (training[0][0].shape[1] == len(MOVE_FEATURES)) != (motion_vocab is not None):
+        raise ValueError("Motion features and vocabulary must be provided together")
     if geometry:
         def augment(p: ReplayPairs) -> ReplayPairs:
             x, y, previous, stage = p
@@ -396,6 +452,7 @@ def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: li
     if fixed_settings:
         targets = targets[..., GAMEPLAY_COLUMNS]
     model = GRUPolicy(embed_states, autoregressive=autoregressive, fixed_settings=fixed_settings,
+                      motion_size=len(motion_vocab) + 1 if motion_vocab else 0,
                       context_dim=(0 if val_context is None else val_context.numel()) + (8 if geometry else 0))
     optimizer = torch.optim.Adam(model.parameters(), lr=0.0003)
     loss_fn = nn.BCEWithLogitsLoss()
@@ -433,7 +490,8 @@ def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: li
         compare(predicted, holdout[2], holdout[1].numpy().astype(bool))
     torch.save({"architecture": "gru", "epochs": epochs, "weights": model.state_dict(),
                 "autoregressive": autoregressive, "match_vocab": vocab,
-                "features": STATE_FEATURES if embed_states else FEATURE_NAMES,
+                "features": MOVE_FEATURES if motion_vocab else STATE_FEATURES if embed_states else FEATURE_NAMES,
+                "motion_vocab": motion_vocab,
                 "bits": (GAME_BITS if fixed_settings else BITS).tolist(), "stage": holdout[3],
                 "settings_mask": profile, "stateful": stateful,
                 "mirror": mirror, "geometry": geometry,
@@ -446,7 +504,9 @@ def train(train_paths: list[Path], test_path: Path, checkpoint: Path, *,
           cache_only: bool = False, gru_epochs: int | None = None,
           embed_states: bool = False, autoregressive: bool = False, match_context: bool = False,
           fixed_settings: bool = False, stateful: bool = False,
-          mirror: bool = False, geometry: bool = False) -> None:
+          mirror: bool = False, geometry: bool = False, embed_moves: bool = False) -> None:
+    if embed_moves:
+        embed_states = True
     if (mirror or geometry) and gru_epochs is None:
         raise ValueError("--mirror and --geometry require --gru-epochs")
     if (fixed_settings or stateful) and gru_epochs is None:
@@ -479,6 +539,8 @@ def train(train_paths: list[Path], test_path: Path, checkpoint: Path, *,
         target = hit = None
         if cache_dir is not None:
             version = f"v{CACHE_VERSION}-states" if embed_states else f"v{CACHE_VERSION}"
+            if embed_moves:
+                version += "-moves"
             if geometry or mirror:
                 version += "-unclipped"
             target = cache_dir / version / f"{digest}.npz"
@@ -499,17 +561,25 @@ def train(train_paths: list[Path], test_path: Path, checkpoint: Path, *,
     torch.set_num_threads(1)
     env: SSF2Env | None = None
     datasets: list[ReplayPairs] = []
+    motion_vocab = {"": 1} if embed_moves else None
     try:
         for path, replay, target, hit in captures[1:] + captures[:1]:
+            motion: list[str] | None = [] if embed_moves else None
             if hit is not None:
-                pairs = load_capture(hit, replay, embed_states=embed_states)
+                pairs = load_capture(hit, replay, embed_states=embed_states, motion=motion)
                 print(f"{path.name}: {len(pairs[0]):,} pairs (cache hit)")
             else:
                 if env is None:
                     env = SSF2Env(step_timeout=10)
-                pairs = collect(env, path, embed_states=embed_states, unclipped=geometry or mirror)
+                pairs = collect(env, path, embed_states=embed_states, unclipped=geometry or mirror,
+                                motion=motion)
                 if target is not None:
-                    save_capture(target, pairs)
+                    save_capture(target, pairs, motion=motion)
+            if motion_vocab is not None and motion is not None:
+                # Cache IDs are local to the replay. Never fit on holdout labels.
+                lookup = torch.tensor([0, *motion_ids(motion, motion_vocab, path != test_path)])
+                ids = pairs[0][:, -6:-2]
+                ids.copy_(lookup[ids.long()])
             datasets.append(pairs)
     finally:
         if env is not None:
@@ -520,7 +590,8 @@ def train(train_paths: list[Path], test_path: Path, checkpoint: Path, *,
                       for _, replay, _, _ in captures[1:]] if match_context else None)
         train_gru(datasets[:-1], datasets[-1], names, test_path.name, checkpoint, gru_epochs,
                   autoregressive=autoregressive, opponents=opponents,
-                  fixed_settings=fixed_settings, stateful=stateful, mirror=mirror, geometry=geometry)
+                  fixed_settings=fixed_settings, stateful=stateful, mirror=mirror, geometry=geometry,
+                  motion_vocab=motion_vocab)
     else:
         train_collected(datasets[:-1], datasets[-1], names, test_path.name, checkpoint)
 
@@ -569,7 +640,13 @@ def _load_player(checkpoint: Path, temperature: float, seed: int, *,
     if not np.isfinite(temperature) or temperature < 0:
         raise ValueError("Temperature must be finite and nonnegative")
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    embed_states = saved["features"] == STATE_FEATURES
+    embed_states = saved["features"] in (STATE_FEATURES, MOVE_FEATURES)
+    motion_vocab = saved.get("motion_vocab")
+    if (saved["features"] == MOVE_FEATURES) != (motion_vocab is not None):
+        raise ValueError("Checkpoint motion layout and vocabulary disagree")
+    if motion_vocab is not None and (motion_vocab.get("") != 1 or
+            sorted(motion_vocab.values()) != list(range(1, len(motion_vocab) + 1))):
+        raise ValueError("Invalid checkpoint motion vocabulary")
     profile = saved.get("settings_mask")
     fixed = profile is not None
     if fixed and (type(profile) is not int or profile & ~int(SETTING_BITS.sum())
@@ -588,6 +665,7 @@ def _load_player(checkpoint: Path, temperature: float, seed: int, *,
     context = match_features(vocab, stage, opponent) if vocab is not None else torch.empty(0)
     if architecture == "gru" and (fixed or saved["bits"] == BITS.tolist()):
         model = GRUPolicy(embed_states, autoregressive=saved.get("autoregressive", False),
+                          motion_size=len(motion_vocab) + 1 if motion_vocab else 0,
                           context_dim=context.numel() + (8 if geometry else 0), fixed_settings=fixed)
     elif architecture == "mlp" and not embed_states:
         model = make_model(len(output_bits))
@@ -618,12 +696,18 @@ def _load_player(checkpoint: Path, temperature: float, seed: int, *,
         return int(output_bits[previous.bool().numpy()].sum())
 
     builder = state_observation if embed_states else build_obs
-    if geometry or saved.get("mirror", False):
-        def build_unclipped(frame: dict, player_id: int) -> np.ndarray:
+    unclipped = geometry or saved.get("mirror", False)
+    if unclipped or motion_vocab is not None:
+        def build_extended(frame: dict, player_id: int) -> np.ndarray:
             obs = builder(frame, player_id)
-            unclip_positions(obs, frame, player_id)
+            if unclipped:
+                unclip_positions(obs, frame, player_id)
+            if motion_vocab is not None:
+                a, b, c, d, t, u = motion_row(frame, player_id)
+                ids = motion_ids([a, b, c, d], motion_vocab, False)
+                obs = np.concatenate((obs, np.asarray([*ids, t / 60, u / 60], dtype=np.float32)))
             return obs
-        return policy, stage, build_unclipped
+        return policy, stage, build_extended
     return policy, stage, builder
 
 
@@ -675,6 +759,8 @@ def main() -> None:
     training.add_argument("--stateful", action="store_true", help="carry detached GRU memory across consecutive windows")
     training.add_argument("--mirror", action="store_true", help="add reflected examples on supported symmetric stages")
     training.add_argument("--geometry", action="store_true", help="add both fighters' distances from the main ledges")
+    training.add_argument("--embed-moves", action="store_true",
+                          help="include action states, animations, moves and animation frame numbers")
     training.add_argument("--embed-states", action="store_true",
                           help="learn embeddings of both fighters' action states (GRU only)")
     training.add_argument("--extra-train", type=Path, action="append", default=[],
@@ -704,7 +790,7 @@ def main() -> None:
                   cache_only=args.cache_only, gru_epochs=args.gru_epochs, embed_states=args.embed_states,
                   autoregressive=args.autoregressive, match_context=args.match_context,
                   fixed_settings=args.fixed_settings, stateful=args.stateful,
-                  mirror=args.mirror, geometry=args.geometry)
+                  mirror=args.mirror, geometry=args.geometry, embed_moves=args.embed_moves)
         else:
             if args.max_ticks < 1:
                 parser.error("--max-ticks must be positive")

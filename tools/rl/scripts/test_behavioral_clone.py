@@ -5,6 +5,34 @@ torch = pytest.importorskip("torch")
 import behavioral_clone as bc
 
 
+def test_motion_vocabulary_cache_and_embeddings(tmp_path):
+    from types import SimpleNamespace
+    frame = {"chars": [{"id": 1, "animation": "idle", "move": None, "frameNum": 8},
+                       {"id": 2, "animation": "fair", "move": "fair", "frameNum": 3}]}
+    assert bc.motion_row(frame, 2) == ("fair", "idle", "fair", "", 3, 8)
+    vocab = {"": 1}
+    assert bc.motion_ids(["fair", "idle"], vocab, True) == [2, 3]
+    assert bc.motion_ids(["idle", "unseen", ""], vocab, False) == [3, 0, 1]
+    assert "unseen" not in vocab
+    x = torch.zeros(3, len(bc.MOVE_FEATURES))
+    x[:, -6:] = torch.tensor([2, 3, 2, 1, 3/60, 8/60])
+    y = torch.zeros(3, len(bc.BITS))
+    path = tmp_path / "motions.npz"
+    bc.save_capture(path, (x, y, y.bool().numpy(), "battlefield"), motion=list(vocab))
+    labels = []
+    replay = SimpleNamespace(frame_count=4, match_settings=SimpleNamespace(stage="battlefield"))
+    pairs = bc.load_capture(path, replay, embed_states=True, motion=labels)
+    assert labels == list(vocab)
+    torch.testing.assert_close(pairs[0], x)
+    model = bc.GRUPolicy(True, motion_size=4)
+    logits, _ = model(bc.sequence_inputs(pairs)[None])
+    logits.sum().backward()
+    assert model.motion_embedding.weight.grad.abs().sum(1).nonzero().flatten().tolist() == [1, 2, 3]
+    del frame["chars"][0]["move"]
+    with pytest.raises(ValueError, match="rebuild"):
+        bc.motion_row(frame, 2)
+
+
 def test_mirror_offset_stage_and_directional_labels():
     x = torch.zeros(2, len(bc.STATE_FEATURES))
     x[:, 0] = .25

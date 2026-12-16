@@ -32,14 +32,40 @@ def _character(record: tuple, names: dict[int, str]) -> dict:
             "controls": controls}
 
 
+def _read_character(raw: bytes, offset: int, names: dict[int, str], extended: bool) -> tuple[dict, int]:
+    if offset + BINARY_CHAR.size > len(raw):
+        raise ValueError("truncated character record")
+    char = _character(BINARY_CHAR.unpack_from(raw, offset), names)
+    offset += BINARY_CHAR.size
+    if extended:
+        for key in ("animation", "move"):
+            if offset + 2 > len(raw):
+                raise ValueError("truncated motion label length")
+            size, = struct.unpack_from(">H", raw, offset)
+            offset += 2
+            if offset + size > len(raw):
+                raise ValueError("truncated motion label")
+            char[key] = raw[offset:offset + size].decode("utf-8") or None
+            offset += size
+        if offset + 4 > len(raw):
+            raise ValueError("truncated animation frame")
+        char["frameNum"], = struct.unpack_from(">i", raw, offset)
+        offset += 4
+    return char, offset
+
+
 def decode_binary_state(kind: int, payload: bytes, char_names: dict[int, str]) -> tuple[dict, int]:
     if len(payload) < BINARY_PREFIX.size:
         raise ValueError("truncated binary state prefix")
-    request, generation, frame, paused, ended, char_count, _ = BINARY_PREFIX.unpack_from(payload)
-    expected = BINARY_PREFIX.size + char_count * BINARY_CHAR.size
-    if len(payload) != expected:
-        raise ValueError(f"binary state length {len(payload)} != expected {expected}")
-    characters = [_character(BINARY_CHAR.unpack_from(payload, BINARY_PREFIX.size + index * BINARY_CHAR.size), char_names) for index in range(char_count)]
+    request, generation, frame, paused, ended, char_count, layout = BINARY_PREFIX.unpack_from(payload)
+    if layout not in (0, 1):
+        raise ValueError(f"unsupported character layout {layout}")
+    characters, offset = [], BINARY_PREFIX.size
+    for _ in range(char_count):
+        char, offset = _read_character(payload, offset, char_names, bool(layout))
+        characters.append(char)
+    if offset != len(payload):
+        raise ValueError("unexpected trailing binary state data")
     state = {"type": "state", "schema": 3, "frame": frame, "paused": paused, "ended": ended, "chars": characters}
     if kind == 1:
         return state, generation
@@ -60,11 +86,9 @@ def decode_episode(generation: int, frame_count: int, payload: bytes, char_names
         frame, paused, ended, char_count = struct.unpack_from(">iBBB", raw, offset)
         offset += 7
         characters = []
-        for _ in range(char_count):
-            if offset + BINARY_CHAR.size > len(raw):
-                raise ValueError("truncated episode character record")
-            characters.append(_character(BINARY_CHAR.unpack_from(raw, offset), char_names))
-            offset += BINARY_CHAR.size
+        for _ in range(char_count & 127):
+            char, offset = _read_character(raw, offset, char_names, bool(char_count & 128))
+            characters.append(char)
         frames.append({"frame": frame, "paused": paused, "ended": ended, "chars": characters})
     if offset != len(raw):
         raise ValueError("unexpected trailing episode data")

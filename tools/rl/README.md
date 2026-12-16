@@ -172,6 +172,20 @@ Both flags require `--gru-epochs`. Either uses unclipped fighter positions
 scaled by 400, with a separate `-unclipped` cache suffix. Omit `--cache-only`
 on the first run. Mirrors and geometry are derived after loading the cache.
 
+### Animation and move embeddings
+
+`--embed-moves` requires `--gru-epochs` and includes `--embed-states`.
+It adds the animation label, attack label and animation frame number for
+each fighter. Both labels use a shared 16-dimensional embedding table;
+frame numbers are divided by 60 without clipping. The checkpoint stores
+the training vocabulary. Missing labels and unseen labels are distinct.
+
+Rebuild with `bash tools/rl/scripts/build_research_swf.sh` and restart
+the research game. Omit `--cache-only` on the first capture. The new
+`-moves` cache stores replay-local labels, remapped for each training split.
+Playback automatically selects the saved layout. Older captures and
+checkpoints still work for models without this option.
+
 ```sh
 .venv/bin/python tools/rl/scripts/behavioral_clone.py train TRAIN.ssfrec HOLDOUT.ssfrec combined.pt \
   --extra-train OTHER.ssfrec --mixed-opponents --gru-epochs 8 --embed-states \

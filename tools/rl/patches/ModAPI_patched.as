@@ -948,7 +948,7 @@ package com.mcleodgaming.ssf2.modapi
             _loc7_++;
          }
          _loc4_.writeByte(_loc6_);
-         _loc4_.writeByte(0);
+         _loc4_.writeByte(1); // Extended character records: animation, move and frame.
          _loc7_ = 0;
          while(_loc7_ < _loc5_.length)
          {
@@ -977,6 +977,7 @@ package com.mcleodgaming.ssf2.modapi
                _loc4_.writeShort(_loc10_ | ((int(_loc8_.State) + 1) << 5));
                _loc4_.writeFloat(_loc9_ != null ? _loc8_.getExecTime() : 0);
                _loc4_.writeInt(_loc8_.getControlBitsAPI(false));
+               rlWriteMotion(_loc4_,_loc8_,_loc9_);
             }
             _loc7_++;
          }
@@ -1021,7 +1022,7 @@ package com.mcleodgaming.ssf2.modapi
             }
             _loc4_++;
          }
-         _loc1_.writeByte(_loc3_);
+         _loc1_.writeByte(_loc3_ | 128); // Extended episode records.
          _loc4_ = 0;
          while(_loc4_ < _loc2_.length)
          {
@@ -1049,6 +1050,7 @@ package com.mcleodgaming.ssf2.modapi
                _loc1_.writeShort(_loc7_ | ((int(_loc5_.State) + 1) << 5));
                _loc1_.writeFloat(_loc6_ != null ? _loc5_.getExecTime() : 0);
                _loc1_.writeInt(_loc5_.getControlBitsAPI(false));
+               rlWriteMotion(_loc1_,_loc5_,_loc6_);
             }
             _loc4_++;
          }
@@ -1056,6 +1058,13 @@ package com.mcleodgaming.ssf2.modapi
       }
 
       /** Send the buffered episode as one compressed binary transfer. */
+      private static function rlWriteMotion(buffer:ByteArray, fighter:Character, move:String) : void
+      {
+         buffer.writeUTF(fighter.CurrentFrame != null ? fighter.CurrentFrame : "");
+         buffer.writeUTF(move != null ? move : "");
+         buffer.writeInt(fighter.CurrentFrameNum);
+      }
+
       private static function rlSendEpisode(param1:int) : void
       {
          var _loc1_:Socket = _rlClient;
@@ -1501,6 +1510,9 @@ package com.mcleodgaming.ssf2.modapi
                   "hitstun":_loc4_.isHitStunOrParalysis() ? 1 : 0,
                   "atkFrame":_loc5_ != null ? 1 : 0,
                   "state":_loc4_.State,
+                  "animation":_loc4_.CurrentFrame,
+                  "move":_loc5_,
+                  "frameNum":_loc4_.CurrentFrameNum,
                   "atkExec":_loc5_ != null ? _loc4_.getExecTime() : 0,
                   "hanging":_loc4_.Hanging ? 1 : 0,
                   "dead":_loc4_.Dead ? 1 : 0,
@@ -1627,6 +1639,8 @@ package com.mcleodgaming.ssf2.modapi
                obj.shielding = ch.Shielding ? 1 : 0;
                obj.hanging = ch.Hanging ? 1 : 0;
                obj.frameNum = ch.CurrentFrameNum;
+               obj.animation = ch.CurrentFrame;
+               obj.move = ch.getCurrentAttackFrame();
                obj.hitLag = ch.HitLag;
                obj.stocks = Boolean(ch.getMatchResults()) ? int(ch.getMatchResults().StockRemaining) : int(ch.getLives());
                // --- attack state (only meaningful while actually attacking) ---
