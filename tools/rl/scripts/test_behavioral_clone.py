@@ -5,6 +5,80 @@ torch = pytest.importorskip("torch")
 import behavioral_clone as bc
 
 
+@pytest.mark.parametrize("fixed", [False, True])
+def test_residual_head(fixed):
+    model = bc.GRUPolicy(True, hidden_size=16, fixed_settings=fixed, residual_head=True,
+                         motion_size=4, geometry=True, context_dim=3)
+    head = model.dependencies
+    previous = torch.randint(2, (2, 4, len(bc.BITS))).float()
+    x = torch.cat((torch.zeros(2, 4, len(bc.MOVE_FEATURES) + 8), previous, torch.ones(2, 4, 3)), -1)
+    base, _ = model(x)
+    expected = previous[..., bc.GAMEPLAY_COLUMNS] if fixed else previous
+    torch.testing.assert_close(base[..., head.width:], expected)
+    with torch.no_grad():
+        head.updates.normal_()
+    targets = torch.zeros_like(expected)
+    logits = head(base, targets)
+    changed = targets.clone()
+    changed[..., head.order[1]] = 1
+    other = head(base, changed)
+    torch.testing.assert_close(logits[..., head.order[:2]], other[..., head.order[:2]])
+    assert not torch.equal(logits[..., head.order[2]], other[..., head.order[2]])
+    generated = model.generate(base)
+    assert torch.equal(generated, (head(base, generated) >= 0).float())
+    logits.sum().backward()
+    assert head.updates.grad.abs().sum() > 0
+    assert model.head.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_tracked_gru_roundtrip(tmp_path, monkeypatch, residual):
+    from unittest.mock import MagicMock
+    import sys
+    sdk = MagicMock()
+    monkeypatch.setitem(sys.modules, "wandb", sdk)
+    x = torch.zeros(4, bc.OBS_DIM)
+    y = torch.zeros(4, len(bc.BITS))
+    pair = x, y, y.bool().numpy(), "battlefield"
+    cp = tmp_path / "model.pt"
+    bc.train_gru([pair], pair, ["train"], "test", cp, 2, autoregressive=True,
+                 fixed_settings=True, hidden_size=32, layers=3, wandb_project="test",
+                 residual_head=residual)
+    run = sdk.init.return_value.__enter__.return_value
+    rows = [call.args[0] for call in run.log.call_args_list]
+    assert [r["epoch"] for r in rows] == [1, 2]
+    assert all(r["train/bce"] > 0 and r["holdout/bce"] > 0 for r in rows)
+    assert rows[-1]["holdout/new_press_hits"] == 0
+    sdk.init.return_value.__exit__.assert_called_once()
+    assert torch.load(cp, weights_only=True)["weights"]["gru.weight_hh_l2"].shape == (96, 32)
+    predict, _ = bc.load_policy(cp)
+    assert isinstance(predict(x[0].numpy()), int)
+
+
+def test_best_checkpoint_preserves_earlier_epoch_without_tracking(tmp_path, monkeypatch):
+    cp = tmp_path / "model.pt"
+    x = torch.zeros(4, bc.OBS_DIM)
+    y = torch.zeros(4, len(bc.BITS))
+    pair = x, y, y.bool().numpy(), "battlefield"
+    original = torch.nn.BCEWithLogitsLoss.forward
+    losses = iter([0.4, 0.2, 0.3])
+
+    def controlled_loss(self, logits, targets):
+        if torch.is_inference_mode_enabled():
+            return torch.tensor(next(losses))
+        return original(self, logits, targets)
+
+    monkeypatch.setattr(torch.nn.BCEWithLogitsLoss, "forward", controlled_loss)
+    bc.train_gru([pair], pair, ["train"], "test", cp, 3, hidden_size=16, save_best=True)
+    best_path = tmp_path / "model.best.pt"
+    best = torch.load(best_path, weights_only=True)
+    final = torch.load(cp, weights_only=True)
+    assert best["epochs"] == 2 and best["holdout_bce"] == pytest.approx(0.2)
+    assert final["epochs"] == 3 and final["holdout_bce"] == pytest.approx(0.3)
+    assert not torch.equal(best["weights"]["head.bias"], final["weights"]["head.bias"])
+    bc.load_policy(best_path)
+
+
 def test_motion_vocabulary_cache_and_embeddings(tmp_path):
     from types import SimpleNamespace
     frame = {"chars": [{"id": 1, "animation": "idle", "move": None, "frameNum": 8},

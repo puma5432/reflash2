@@ -262,10 +262,14 @@ class SSF2Bridge:
                 continue
 
     def _send(self, message: dict[str, Any]) -> None:
+        self._send_lines([message])
+
+    def _send_lines(self, messages: list[dict[str, Any]]) -> None:
         if self._sock is None:
-             raise BridgeError("not connected")
+            raise BridgeError("not connected")
+        payload = "".join(json.dumps(m, separators=(",", ":")) + "\n" for m in messages)
         with self._send_lock:
-             self._sock.sendall((json.dumps(message, separators=(",", ":")) + "\n").encode())
+            self._sock.sendall(payload.encode())
 
     def _send_request(self, command: str) -> int:
         with self._request_lock:
@@ -273,11 +277,25 @@ class SSF2Bridge:
         self._send({"type": command, "request": request});
         return request
 
-    def send_input(self, player: int, bits: int) -> None:
+    @staticmethod
+    def _input_message(player: int, bits: int) -> dict[str, Any]:
         if not isinstance(bits, Integral): raise BridgeError(f"invalid controls mask: {bits!r}")
         bits = int(bits)
         if bits < 0 or bits >> 22: raise BridgeError(f"invalid controls mask: {bits!r}")
-        self._send({"type": "input", "player": int(player), "bits": bits})
+        return {"type": "input", "player": int(player), "bits": bits}
+
+    def send_input(self, player: int, bits: int) -> None:
+        self._send(self._input_message(player, bits))
+
+    def step_with_inputs(self, masks: dict[int, int]) -> int:
+        messages = [self._input_message(player, mask) for player, mask in masks.items()]
+        with self._request_lock:
+            request = self._next_request
+            self._next_request += 1
+        messages.append({"type": "step_sync", "request": request})
+        self._send_lines(messages)
+        return request
+
     def takeover(self, player: int) -> None: self._send({"type": "takeover", "player": int(player)})
     def set_overlay(self, player: int) -> None:
         if not isinstance(player, int) or player < 0: raise BridgeError(f"invalid overlay player: {player!r}")
@@ -291,6 +309,20 @@ class SSF2Bridge:
     def step_frame(self) -> int: return self._send_request("step")
     def step_frame_sync(self) -> int: return self._send_request("step_sync")
     def resume(self) -> int: return self._send_request("resume")
+    def replay_branch_step(self, player: int, bits: int) -> int:
+        """Replace a human replay slot's controls for one tick only."""
+        from ..game.controls import START
+        if type(player) is not int or player not in (1, 2):
+            raise BridgeError("Expected replay player 1 or 2")
+        message = self._input_message(player, bits)
+        if message["bits"] & START:
+            raise BridgeError("Replay branches cannot pause")
+        with self._request_lock:
+            request = self._next_request
+            self._next_request += 1
+        self._send({**message, "type": "replay_branch_step", "request": request})
+        return request
+
     def fast_replay_batch(self, max_frames: int) -> int:
         """Advance a paused native replay and wait for `fast_replay_complete`."""
         if not isinstance(max_frames, int) or isinstance(max_frames, bool) or not 0 < max_frames <= 4096:

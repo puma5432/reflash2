@@ -31,6 +31,8 @@ package com.mcleodgaming.ssf2.modapi
    import flash.text.TextFormat;
    import flash.utils.ByteArray;
    import flash.utils.Endian;
+   import flash.utils.getTimer;
+   import flash.utils.getDefinitionByName;
 
    /**
     * ModAPI + RL research bridge.
@@ -99,6 +101,9 @@ package com.mcleodgaming.ssf2.modapi
       // Fast replay batches run direct simulation while preserving the normal
       // episode buffer. A batch is deliberately bounded by the client.
       private static var _rlFastReplayActive:Boolean = false;
+      private static var _rlBranchPlayer:int = 0;
+      private static var _rlBranchMask:int = 0;
+      private static var _rlBranchApplied:Boolean = false;
 
       private static var _rlFastReplayRequest:int = -1;
 
@@ -129,6 +134,11 @@ package com.mcleodgaming.ssf2.modapi
       private static var _rlPauseAfterTick:Boolean = false;
 
       private static var _rlStepRequest:int = -1;
+      private static var _rlProfileStart:int = 0;
+      private static var _rlProfileRequest:int = -1;
+      private static var _rlProfileTicks:int = 0;
+      private static var _rlProfileMs:Number = 0;
+      private static var _rlProfiling:Boolean = false;
 
       private static var _rlMatchGeneration:int = 0;
 
@@ -669,6 +679,12 @@ package com.mcleodgaming.ssf2.modapi
          {
             return;
          }
+         var air:Class = getDefinitionByName("flash.desktop.NativeApplication") as Class;
+         var appID:String = air["nativeApplication"].applicationID;
+         if(appID == "com.mcleodgaming.ssf22" || appID == "com.mcleodgaming.ssf23" || appID == "com.mcleodgaming.ssf24")
+         {
+            setRLPort(4660 + int(appID.charAt(appID.length - 1)) - 2);
+         }
          rlStartServer();
          if(_rlServer == null && Boolean(Main.Root) && Boolean(Main.Root.stage))
          {
@@ -1151,6 +1167,21 @@ package com.mcleodgaming.ssf2.modapi
          {
             rlTakeOver(int(_loc2_.player));
          }
+         else if(_loc3_ == "profile_start" || _loc3_ == "profile_stop" || _loc3_ == "profile_probe")
+         {
+            if(_loc3_ == "profile_start")
+            {
+               _rlProfileTicks = 0;
+               _rlProfileMs = 0;
+               _rlProfiling = true;
+               _rlProfileRequest = -1;
+            }
+            else if(_loc3_ == "profile_stop")
+            {
+               _rlProfiling = false;
+            }
+            rlSend({"type":"ack","request":int(_loc2_.request),"command":_loc3_,"ticks":_rlProfileTicks,"engine_ms":_rlProfileMs});
+         }
          else if(_loc3_ == "ping")
          {
             rlSend({"type":"pong"});
@@ -1226,6 +1257,10 @@ package com.mcleodgaming.ssf2.modapi
          {
             rlFastReplayBatch(int(_loc2_.request),int(_loc2_.max_frames));
          }
+         else if(_loc3_ == "replay_branch_step")
+         {
+            rlFastReplayBatch(int(_loc2_.request),1,int(_loc2_.player),int(_loc2_.bits));
+         }
          else if(_loc3_ == "resume")
          {
             rlResume(int(_loc2_.request));
@@ -1293,6 +1328,11 @@ package com.mcleodgaming.ssf2.modapi
          }
          _rlStepRequest = param1;
          _rlPauseAfterTick = true;
+         if(_rlProfiling)
+         {
+            _rlProfileRequest = param1;
+            _rlProfileStart = getTimer();
+         }
          if(!_api.stepResearchFrame())
          {
             _rlPauseAfterTick = false;
@@ -1338,7 +1378,17 @@ package com.mcleodgaming.ssf2.modapi
        * traffic. rlOnTick buffers each completed frame and re-establishes the
        * silent pause required by the next direct step.
        */
-      private static function rlFastReplayBatch(param1:int, param2:int) : void
+      public static function rlReplayMask(player:int, recorded:int) : int
+      {
+         if(_rlFastReplayActive && player == _rlBranchPlayer)
+         {
+            _rlBranchApplied = true;
+            return _rlBranchMask;
+         }
+         return recorded;
+      }
+
+      private static function rlFastReplayBatch(param1:int, param2:int, player:int = 0, mask:int = 0) : void
       {
          if(_rlFastReplayActive)
          {
@@ -1350,6 +1400,9 @@ package com.mcleodgaming.ssf2.modapi
             rlSend({"type":"error","request":param1,"command":"fast_replay_batch","message":"fast replay batch requires recording, a paused active replay, and positive frame count"});
             return;
          }
+         _rlBranchPlayer = player;
+         _rlBranchMask = mask;
+         _rlBranchApplied = false;
          _rlFastReplayActive = true;
          _rlFastReplayRequest = param1;
          _rlFastReplayAdvanced = 0;
@@ -1374,6 +1427,7 @@ package com.mcleodgaming.ssf2.modapi
          }
          finally
          {
+            _rlBranchPlayer = 0;
             _rlFastReplayActive = false;
             if(isReady() && !_api.ResearchPaused)
             {
@@ -1388,6 +1442,11 @@ package com.mcleodgaming.ssf2.modapi
          if(_loc4_ && _rlFastReplayAdvanced == 0 && !_loc3_)
          {
             rlSend({"type":"error","request":param1,"command":"fast_replay_batch","message":"research frame could not run"});
+            return;
+         }
+         if(player != 0 && !_rlBranchApplied)
+         {
+            rlSend({"type":"error","request":param1,"message":"Replay input override was not consumed"});
             return;
          }
          rlSend({"type":"fast_replay_complete","request":param1,"command":"fast_replay_batch","advanced":_rlFastReplayAdvanced,"frame":_api.ElapsedFrames,"ended":_api.GameEnded ? 1 : 0,"done":_loc3_ ? 1 : 0,"state":rlBuildMinimalState()});
@@ -1430,6 +1489,11 @@ package com.mcleodgaming.ssf2.modapi
          _rlStateCount++;
          if(_rlEpisodeRecording)
          {
+            if(_rlPauseReplayOnStart)
+            {
+               _rlEpisodeBuffer.clear();
+               _rlEpisodeFrameCount = 0;
+            }
             rlBufferFrame();
          }
          // The first replay tick establishes live match state. Pause directly
@@ -1444,6 +1508,12 @@ package com.mcleodgaming.ssf2.modapi
          if(_rlPauseAfterTick)
          {
             var _loc2_:int = _rlStepRequest;
+            if(_rlProfiling && _rlProfileRequest == _loc2_)
+            {
+               _rlProfileRequest = -1;
+               _rlProfileMs += int(getTimer() - _rlProfileStart);
+               _rlProfileTicks++;
+            }
             _rlPauseAfterTick = false;
             _rlStepRequest = -1;
             _api.setResearchPaused(true);

@@ -84,6 +84,18 @@ def test_match_ready_caches_names_metadata_and_generation() -> None:
     assert bridge._char_names[2] == "Zero Suit Samus"
 
 
+def test_replay_override_validates_and_correlates(monkeypatch):
+    from ssf2_rl.game.controls import START
+    bridge = SSF2Bridge()
+    messages = []
+    monkeypatch.setattr(bridge, "_send", messages.append)
+    for player, bits in [(0, 0), (3, 0), (True, 0), (1, START), (2, -1), (2, 1 << 22)]:
+        with pytest.raises(BridgeError):
+            bridge.replay_branch_step(player, bits)
+    request = bridge.replay_branch_step(2, 0)
+    assert messages == [dict(type="replay_branch_step", request=request, player=2, bits=0)]
+
+
 def test_fast_replay_batch_serializes_a_correlated_bounded_request() -> None:
     bridge = SSF2Bridge()
     messages: list[dict] = []
@@ -107,6 +119,25 @@ def test_fast_replay_complete_waits_for_its_matching_request() -> None:
     assert reply["advanced"] == 12
     assert reply["done"] == 1
     assert bridge.drain_events() == [{"type": "fast_replay_complete", "request": 2, "advanced": 256, "done": 0}]
+
+
+def test_coalesced_step_preserves_order_and_validates_before_send():
+    from unittest.mock import Mock
+    bridge = SSF2Bridge()
+    sock = Mock()
+    bridge._sock = sock
+    with pytest.raises(BridgeError):
+        bridge.step_with_inputs({1: 32, 2: -1})
+    sock.sendall.assert_not_called()
+    request = bridge.step_with_inputs({1: np.int64(32), 2: 0})
+    sock.sendall.assert_called_once()
+    payload = sock.sendall.call_args.args[0]
+    assert payload.endswith(b"\n")
+    assert list(map(json.loads, payload.splitlines())) == [
+        {"type": "input", "player": 1, "bits": 32},
+        {"type": "input", "player": 2, "bits": 0},
+        {"type": "step_sync", "request": request},
+    ]
 
 
 def test_send_input_accepts_a_numpy_integer_mask() -> None:

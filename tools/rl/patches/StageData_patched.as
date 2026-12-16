@@ -3239,7 +3239,7 @@ package com.mcleodgaming.ssf2.engine
                   {
                      if(this.PLAYERS[_loc2_] != null && Boolean(this.PLAYERS[_loc2_].IsHuman))
                      {
-                        this.PLAYERS[_loc2_].ControlSettings.setControlsObject(new ControlsObject(this.m_replayData.retrieveControls(_loc2_ + 1)));
+                        this.PLAYERS[_loc2_].ControlSettings.setControlsObject(new ControlsObject(ModAPI.rlReplayMask(_loc2_ + 1,this.m_replayData.retrieveControls(_loc2_ + 1))));
                      }
                      _loc2_++;
                   }
@@ -5782,4 +5782,3 @@ package com.mcleodgaming.ssf2.engine
       }
    }
 }
-

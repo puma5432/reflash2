@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -300,14 +301,18 @@ def choose(logits: torch.Tensor, temperature: float, generator: torch.Generator 
     return (logits >= 0).float()
 
 
+def button_order(bits: np.ndarray) -> list[int]:
+    names = [BIT_NAMES[b] for b in bits]
+    first = ["RIGHT", "LEFT", "UP", "DOWN", "DASH", "JUMP"]
+    return [names.index(n) for n in first + [n for n in names if n not in first]]
+
+
 class ButtonDependencies(nn.Module):
     """Condition each button's logit on earlier choices within the same tick."""
 
     def __init__(self, bits: np.ndarray = BITS) -> None:
         super().__init__()
-        names = [BIT_NAMES[b] for b in bits]
-        first = ["RIGHT", "LEFT", "UP", "DOWN", "DASH", "JUMP"]
-        self.order = [names.index(n) for n in first + [n for n in names if n not in first]]
+        self.order = button_order(bits)
         self.weights = nn.Parameter(torch.zeros(len(bits), len(bits)))
 
     def forward(self, base: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -328,9 +333,48 @@ class ButtonDependencies(nn.Module):
         return result
 
 
+class ResidualButtons(nn.Module):
+    """Update a per-tick residual after each demonstrated or sampled bit."""
+
+    width = 128
+
+    def __init__(self, bits: np.ndarray) -> None:
+        super().__init__()
+        self.order = button_order(bits)
+        self.readers = nn.ModuleList(nn.Linear(self.width + 1, 1) for _ in bits)
+        # One learned update for each binary outcome; the last bit has no successors.
+        self.updates = nn.Parameter(torch.zeros(len(bits) - 1, 2, self.width))
+
+    def _decode(self, base: torch.Tensor, targets: torch.Tensor | None,
+                temperature: float, generator: torch.Generator | None) -> torch.Tensor:
+        residual, previous = base.split([self.width, len(self.order)], dim=-1)
+        result = torch.empty_like(previous)
+        for i, button in enumerate(self.order):
+            features = torch.cat((residual, previous[..., button:button + 1]), dim=-1)
+            logit = self.readers[i](features).squeeze(-1)
+            if targets is None:
+                bit = choose(logit, temperature, generator)
+                result[..., button] = bit
+            else:
+                bit = targets[..., button]
+                result[..., button] = logit
+            if i < len(self.updates):
+                residual = residual + self.updates[i][bit.long()]
+        return result
+
+    def forward(self, base: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return self._decode(base, targets, 0, None)
+
+    def generate(self, base: torch.Tensor, temperature: float,
+                 generator: torch.Generator | None) -> torch.Tensor:
+        return self._decode(base, None, temperature, generator)
+
+
 class GRUPolicy(nn.Module):
     def __init__(self, embed_states: bool = False, *, autoregressive: bool = False,
-                 context_dim: int = 0, fixed_settings: bool = False, motion_size: int = 0) -> None:
+                 context_dim: int = 0, fixed_settings: bool = False, motion_size: int = 0,
+                 hidden_size: int = 256, layers: int = 2, residual_head: bool = False,
+                 geometry: bool = False) -> None:
         super().__init__()
         self.state_embedding = nn.Embedding(STATE_COUNT, EMBED_DIM) if embed_states else None
         width = OBS_DIM + len(BITS) + (2 * EMBED_DIM if embed_states else 0)
@@ -340,10 +384,14 @@ class GRUPolicy(nn.Module):
                 raise ValueError("Motion embeddings require action states")
             self.motion_embedding = nn.Embedding(motion_size, EMBED_DIM, padding_idx=0)
             width += 4 * EMBED_DIM + 2
-        self.gru = nn.GRU(width + context_dim, 256, num_layers=2, batch_first=True)
+        self.previous_start = width - len(BITS) + (8 if geometry else 0)
+        self.gru = nn.GRU(self.previous_start + len(BITS) + context_dim, hidden_size,
+                          num_layers=layers, batch_first=True)
         bits = GAME_BITS if fixed_settings else BITS
-        self.head = nn.Linear(256, len(bits))
-        self.dependencies = ButtonDependencies(bits) if autoregressive else None
+        self.fixed_settings = fixed_settings
+        self.head = nn.Linear(hidden_size, ResidualButtons.width if residual_head else len(bits))
+        self.dependencies = (ResidualButtons(bits) if residual_head else
+                             ButtonDependencies(bits) if autoregressive else None)
 
     def forward(self, inputs: torch.Tensor, hidden: torch.Tensor | None = None
                 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -357,7 +405,13 @@ class GRUPolicy(nn.Module):
                 buttons = torch.cat((motion, buttons[..., 4:]), dim=-1)
             inputs = torch.cat((obs, embedded, buttons), dim=-1)
         outputs, hidden = self.gru(inputs, hidden)
-        return self.head(outputs), hidden
+        base = self.head(outputs)
+        if isinstance(self.dependencies, ResidualButtons):
+            previous = inputs[..., self.previous_start:self.previous_start + len(BITS)]
+            if self.fixed_settings:
+                previous = previous[..., GAMEPLAY_COLUMNS]
+            base = torch.cat((base, previous), dim=-1)
+        return base, hidden
 
     def generate(self, logits: torch.Tensor, temperature: float = 0,
                  generator: torch.Generator | None = None) -> torch.Tensor:
@@ -409,11 +463,44 @@ def recurrent_batches(lengths: list[int], batch_size: int = 32):
             active = [active[j] for j in lanes]
 
 
+def tracking_run(project: str | None, config: dict):
+    if project is None:
+        return nullcontext()
+    try:
+        import wandb
+    except ImportError as exc:
+        raise RuntimeError("Install tracking with pip install -e './python[tracking]'") from exc
+    return wandb.init(project=project, config=config, settings=wandb.Settings(
+        disable_git=True, disable_code=True, console="off"))
+
+
+def holdout_metrics(predicted: np.ndarray, previous: np.ndarray, actual: np.ndarray) -> dict:
+    presses = predicted & ~previous
+    hits = int((presses & actual).sum())
+    predicted_count, actual_count = int(presses.sum()), int((actual & ~previous).sum())
+    total = int(predicted.sum() + actual.sum())
+    metrics = {
+        "holdout/exact": float((predicted == actual).all(axis=1).mean()),
+        "holdout/new_press_hits": hits, "holdout/new_press_predictions": predicted_count,
+        "holdout/new_press_actual": actual_count,
+    }
+    if total:
+        metrics["holdout/micro_f1"] = 2 * int((predicted & actual).sum()) / total
+    if predicted_count:
+        metrics["holdout/new_press_precision"] = hits / predicted_count
+    if actual_count:
+        metrics["holdout/new_press_recall"] = hits / actual_count
+    return metrics
+
+
 def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: list[str],
               holdout_name: str, checkpoint: Path, epochs: int, *, autoregressive: bool = False,
               opponents: list[str] | None = None, fixed_settings: bool = False,
               stateful: bool = False, mirror: bool = False, geometry: bool = False,
-              motion_vocab: dict[str, int] | None = None) -> None:
+              motion_vocab: dict[str, int] | None = None, wandb_project: str | None = None,
+              hidden_size: int = 256, layers: int = 2, save_best: bool = False,
+              residual_head: bool = False) -> None:
+    autoregressive = autoregressive or residual_head
     original_count = len(training)
     if mirror:
         extra = [i for i, p in enumerate(training) if p[3] in MIRROR_STAGES]
@@ -452,14 +539,17 @@ def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: li
     if fixed_settings:
         targets = targets[..., GAMEPLAY_COLUMNS]
     model = GRUPolicy(embed_states, autoregressive=autoregressive, fixed_settings=fixed_settings,
+                      hidden_size=hidden_size, layers=layers,
                       motion_size=len(motion_vocab) + 1 if motion_vocab else 0,
-                      context_dim=(0 if val_context is None else val_context.numel()) + (8 if geometry else 0))
+                      geometry=geometry, residual_head=residual_head,
+                      context_dim=0 if val_context is None else val_context.numel())
     optimizer = torch.optim.Adam(model.parameters(), lr=0.0003)
     loss_fn = nn.BCEWithLogitsLoss()
     count = int(valid.sum())
     print(f"GRU: {sum(p.numel() for p in model.parameters()):,} parameters; "
           f"{count:,} pairs from {len(training)} replays")
-    for epoch in range(epochs):
+    def train_epoch() -> float:
+        model.train()
         total = 0.0
         hidden = None
         batches = (recurrent_batches(lengths) if stateful else
@@ -476,26 +566,66 @@ def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: li
             nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
             total += loss.item() * int(mask.sum())
-        print(f"Epoch {epoch + 1}/{epochs}: BCE {total / count:.5f}", flush=True)
+        return total / count
 
-    model.eval()
-    with torch.inference_mode():
-        logits, _ = model(sequence_inputs(holdout, val_context).unsqueeze(0))
-        print("Holdout with human input history, deterministic threshold:")
-        predicted = model.generate(logits[0]).bool().numpy()
-        if fixed_settings:
-            full = holdout[2].copy()
-            full[:, GAMEPLAY_COLUMNS] = predicted
-            predicted = full
-        compare(predicted, holdout[2], holdout[1].numpy().astype(bool))
-    torch.save({"architecture": "gru", "epochs": epochs, "weights": model.state_dict(),
-                "autoregressive": autoregressive, "match_vocab": vocab,
-                "features": MOVE_FEATURES if motion_vocab else STATE_FEATURES if embed_states else FEATURE_NAMES,
-                "motion_vocab": motion_vocab,
-                "bits": (GAME_BITS if fixed_settings else BITS).tolist(), "stage": holdout[3],
-                "settings_mask": profile, "stateful": stateful,
-                "mirror": mirror, "geometry": geometry,
-                "train_replays": train_names, "holdout_replay": holdout_name}, checkpoint)
+    config = dict(hidden_size=hidden_size, layers=layers, epochs=epochs, seed=torch.initial_seed(),
+                  parameters=sum(p.numel() for p in model.parameters()), pairs=count,
+                  train_replays=original_count, sequences=len(training), unroll=length,
+                  batch_size=32, learning_rate=optimizer.param_groups[0]["lr"],
+                  embed_states=embed_states, embed_moves=bool(motion_vocab), match_context=bool(vocab),
+                  autoregressive=autoregressive, residual_head=residual_head,
+                  fixed_settings=fixed_settings, stateful=stateful,
+                  mirror=mirror, geometry=geometry)
+    actual = holdout[1].numpy().astype(bool)
+    val_targets = holdout[1][:, GAMEPLAY_COLUMNS] if fixed_settings else holdout[1]
+    best_loss = float("inf")
+    best_path = checkpoint.with_name(f"{checkpoint.stem}.best{checkpoint.suffix}")
+
+    def save(path: Path, epoch: int, bce: float) -> None:
+        torch.save({
+            "architecture": "gru", "epochs": epoch, "weights": model.state_dict(),
+            "holdout_bce": bce, "hidden_size": hidden_size, "layers": layers,
+            "autoregressive": autoregressive, "residual_head": residual_head, "match_vocab": vocab,
+            "features": MOVE_FEATURES if motion_vocab else STATE_FEATURES if embed_states else FEATURE_NAMES,
+            "motion_vocab": motion_vocab,
+            "bits": (GAME_BITS if fixed_settings else BITS).tolist(), "stage": holdout[3],
+            "settings_mask": profile, "stateful": stateful,
+            "mirror": mirror, "geometry": geometry,
+            "train_replays": train_names, "holdout_replay": holdout_name,
+        }, path)
+
+    with tracking_run(wandb_project, config) as run:
+        for epoch in range(1, epochs + 1):
+            loss = train_epoch()
+            print(f"Epoch {epoch}/{epochs}: BCE {loss:.5f}", flush=True)
+            if run is None and not save_best and epoch != epochs:
+                continue
+            model.eval()
+            with torch.inference_mode():
+                logits, _ = model(sequence_inputs(holdout, val_context).unsqueeze(0))
+                predicted = model.generate(logits[0]).bool().numpy()
+                if fixed_settings:
+                    full = holdout[2].copy()
+                    full[:, GAMEPLAY_COLUMNS] = predicted
+                    predicted = full
+                teacher = logits[0]
+                if model.dependencies is not None:
+                    teacher = model.dependencies(teacher, val_targets)
+                bce = loss_fn(teacher, val_targets).item()
+                if not np.isfinite(bce):
+                    raise ValueError(f"Nonfinite holdout loss at epoch {epoch}")
+                if save_best and bce < best_loss:
+                    best_loss = bce
+                    save(best_path, epoch, bce)
+                    print(f"Best holdout BCE {bce:.5f} at epoch {epoch}: {best_path}")
+                if run is not None:
+                    run.log({"epoch": epoch, "train/bce": loss,
+                             "holdout/bce": bce,
+                             **holdout_metrics(predicted, holdout[2], actual)})
+                if epoch == epochs:
+                    print("Holdout with human input history, deterministic threshold:")
+                    compare(predicted, holdout[2], actual)
+                    save(checkpoint, epoch, bce)
     print(f"Saved {checkpoint}")
 
 
@@ -504,7 +634,17 @@ def train(train_paths: list[Path], test_path: Path, checkpoint: Path, *,
           cache_only: bool = False, gru_epochs: int | None = None,
           embed_states: bool = False, autoregressive: bool = False, match_context: bool = False,
           fixed_settings: bool = False, stateful: bool = False,
-          mirror: bool = False, geometry: bool = False, embed_moves: bool = False) -> None:
+          mirror: bool = False, geometry: bool = False, embed_moves: bool = False,
+          wandb_project: str | None = None, hidden_size: int = 256, layers: int = 2,
+          save_best: bool = False, residual_head: bool = False) -> None:
+    if residual_head and gru_epochs is None:
+        raise ValueError("--residual-head requires --gru-epochs")
+    if save_best and gru_epochs is None:
+        raise ValueError("--save-best requires --gru-epochs")
+    if hidden_size < 1 or layers < 1:
+        raise ValueError("GRU hidden size and layer count must be positive")
+    if gru_epochs is None and (wandb_project is not None or (hidden_size, layers) != (256, 2)):
+        raise ValueError("Tracking and GRU dimensions require --gru-epochs")
     if embed_moves:
         embed_states = True
     if (mirror or geometry) and gru_epochs is None:
@@ -591,7 +731,9 @@ def train(train_paths: list[Path], test_path: Path, checkpoint: Path, *,
         train_gru(datasets[:-1], datasets[-1], names, test_path.name, checkpoint, gru_epochs,
                   autoregressive=autoregressive, opponents=opponents,
                   fixed_settings=fixed_settings, stateful=stateful, mirror=mirror, geometry=geometry,
-                  motion_vocab=motion_vocab)
+                  motion_vocab=motion_vocab, wandb_project=wandb_project,
+                  hidden_size=hidden_size, layers=layers, save_best=save_best,
+                  residual_head=residual_head)
     else:
         train_collected(datasets[:-1], datasets[-1], names, test_path.name, checkpoint)
 
@@ -640,6 +782,11 @@ def _load_player(checkpoint: Path, temperature: float, seed: int, *,
     if not np.isfinite(temperature) or temperature < 0:
         raise ValueError("Temperature must be finite and nonnegative")
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    model, context, stage = restore_model(saved, stage, opponent)
+    return make_player(saved, model, context, stage, temperature, seed)
+
+
+def restore_model(saved: dict, stage: str | None, opponent: str):
     embed_states = saved["features"] in (STATE_FEATURES, MOVE_FEATURES)
     motion_vocab = saved.get("motion_vocab")
     if (saved["features"] == MOVE_FEATURES) != (motion_vocab is not None):
@@ -665,14 +812,28 @@ def _load_player(checkpoint: Path, temperature: float, seed: int, *,
     context = match_features(vocab, stage, opponent) if vocab is not None else torch.empty(0)
     if architecture == "gru" and (fixed or saved["bits"] == BITS.tolist()):
         model = GRUPolicy(embed_states, autoregressive=saved.get("autoregressive", False),
+                          hidden_size=saved.get("hidden_size", 256), layers=saved.get("layers", 2),
                           motion_size=len(motion_vocab) + 1 if motion_vocab else 0,
-                          context_dim=context.numel() + (8 if geometry else 0), fixed_settings=fixed)
+                          geometry=geometry, residual_head=saved.get("residual_head", False),
+                          context_dim=context.numel(), fixed_settings=fixed)
     elif architecture == "mlp" and not embed_states:
         model = make_model(len(output_bits))
     else:
         raise ValueError("Unsupported checkpoint architecture or button layout")
     model.eval()
     model.load_state_dict(saved["weights"])
+    return model, context, stage
+
+
+def make_player(saved: dict, model: nn.Module, context: torch.Tensor, stage: str,
+                temperature: float, seed: int, *,
+                trajectory: list[tuple[torch.Tensor, torch.Tensor]] | None = None):
+    profile = saved.get("settings_mask")
+    fixed = profile is not None
+    output_bits = np.asarray(saved["bits"], dtype=np.int64)
+    geometry = saved.get("geometry", False)
+    motion_vocab = saved.get("motion_vocab")
+    embed_states = saved["features"] in (STATE_FEATURES, MOVE_FEATURES)
     hidden = None
     previous = (torch.from_numpy((BITS & profile) != 0).float() if fixed
                 else torch.zeros(len(output_bits)))
@@ -685,8 +846,11 @@ def _load_player(checkpoint: Path, temperature: float, seed: int, *,
         if geometry:
             x = torch.cat((x, ledge_features(x, stage)))
         if isinstance(model, GRUPolicy):
-            output, hidden = model(torch.cat((x, previous, context)).view(1, 1, -1), hidden)
+            inputs = torch.cat((x, previous, context))
+            output, hidden = model(inputs.view(1, 1, -1), hidden)
             pressed = model.generate(output[0, 0], temperature, generator)
+            if trajectory is not None:
+                trajectory.append((inputs, pressed))
             if fixed:
                 previous[GAMEPLAY_COLUMNS] = pressed
                 return profile | int(output_bits[pressed.bool().numpy()].sum())
@@ -753,7 +917,12 @@ def main() -> None:
     training.add_argument("holdout_replay", type=Path)
     training.add_argument("checkpoint", type=Path)
     training.add_argument("--gru-epochs", type=int, help="train a GRU instead of the default MLP")
+    training.add_argument("--hidden-size", type=int, default=256, help="GRU units per layer")
+    training.add_argument("--layers", type=int, default=2, help="number of GRU layers")
+    training.add_argument("--save-best", action="store_true", help="also save lowest holdout BCE GRU")
+    training.add_argument("--wandb-project", help="log GRU training to this W&B project")
     training.add_argument("--autoregressive", action="store_true", help="condition buttons on earlier same-tick choices")
+    training.add_argument("--residual-head", action="store_true", help="use residual autoregressive GRU controller")
     training.add_argument("--match-context", action="store_true", help="include stage and opponent identity")
     training.add_argument("--fixed-settings", action="store_true", help="condition on settings; predict only gameplay buttons")
     training.add_argument("--stateful", action="store_true", help="carry detached GRU memory across consecutive windows")
@@ -790,7 +959,9 @@ def main() -> None:
                   cache_only=args.cache_only, gru_epochs=args.gru_epochs, embed_states=args.embed_states,
                   autoregressive=args.autoregressive, match_context=args.match_context,
                   fixed_settings=args.fixed_settings, stateful=args.stateful,
-                  mirror=args.mirror, geometry=args.geometry, embed_moves=args.embed_moves)
+                  mirror=args.mirror, geometry=args.geometry, embed_moves=args.embed_moves,
+                  wandb_project=args.wandb_project, hidden_size=args.hidden_size, layers=args.layers,
+                  save_best=args.save_best, residual_head=args.residual_head)
         else:
             if args.max_ticks < 1:
                 parser.error("--max-ticks must be positive")

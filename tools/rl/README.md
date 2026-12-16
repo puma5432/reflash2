@@ -29,6 +29,95 @@ The build replaces the four ActionScript classes in a working SWF, then deploys 
 
 ## Diagnostics
 
+### Marth mirror self-play (AIR)
+
+```sh
+WANDB_MODE=offline .venv/bin/python tools/rl/scripts/self_play.py "$MODEL" \
+    marth-self-play.pt --games 10 --wandb-project ssf2-rl
+```
+
+Use a fixed-settings supervised GRU and a new output path. One policy plays
+both sides on Battlefield with independent memory and sampling streams at
+temperature 1. The GRU and embeddings stay frozen. Each one-stock game
+contributes both trajectories to one REINFORCE update of the controller head
+and its dependencies. Reward is net positive damage inflicted divided by 100
+plus net stocks taken; P2 receives the opposite. Returns stop at KO or the
+3600-tick cap, without bootstrapping. Defaults: `--gamma .99 --lr 1e-5`.
+Games without reward are skipped. Use the output like a normal playback
+checkpoint. Further runs start a new optimizer. Mirror wins measure seat
+balance, not improvement; evaluate against a fixed opponent.
+
+### Replay-backed save points
+
+Rebuild the research SWF and use an unchanged two-human recording:
+
+```python
+from pathlib import Path
+from contextlib import closing
+from ssf2_rl import SSF2Env
+from ssf2_rl.env.replay import ReplayPoint
+
+point = ReplayPoint.save(Path("match.ssfrec"), tick=1417)
+with closing(SSF2Env()) as env:
+    original = point.restore(env, 90, player=2, policy=lambda state: None)
+    neutral = point.restore(env, 90, player=2, policy=lambda state: 0)
+```
+
+Each restore replays the prefix, then calls the policy with completed state
+`t` for input `t+1`. Return a full native mask (including desired settings,
+no START) or `None` to use that tick's original input. The other player's
+inputs remain recorded. The returned episode includes the prefix; use
+`neutral.frames[point.tick:]` for the branch. The horizon must fit in the
+recording and the match can end early. The replay file is never edited.
+Restore time grows with the tick; this is not an in-memory engine snapshot.
+Reset or reconstruct any external policy memory separately per attempt.
+
+### Parallel reactive benchmark (macOS AIR)
+
+Rebuild the research SWF first. With `MODEL` pointing to a GRU checkpoint:
+
+```sh
+.venv/bin/python tools/rl/scripts/parallel_checks.py "$MODEL" --workers 1 --separate-writes
+.venv/bin/python tools/rl/scripts/parallel_checks.py "$MODEL" --workers 1
+.venv/bin/python tools/rl/scripts/parallel_checks.py "$MODEL" --workers 3 --ticks 500
+```
+
+Workers use temporary descriptors with the three supported alternate AIR IDs
+and loopback ports 4660 through 4662. Leave those instances and ports free.
+The initial window is hidden unless `--visible` is given. This is not a
+display-free runtime: `StageData.stepResearchFrame` calls `PERFORMALL`, and
+`InteractiveSprite` uses timeline frames and platform shape hit tests.
+Each match has its own GRU memory and sampling seed. Throughput counts all
+worker ticks over wall time after 25 warmup steps, not startup or reset.
+Inference is independent per worker, not batched.
+
+`SSF2Env(..., lockstep=True, lockstep_mode="synchronous", coalesce_inputs=True)`
+sends all players' input lines and the step command in one socket write. The
+benchmark uses this by default. Normal environments retain separate writes.
+Both paths wait for one state per tick, without action repeat.
+
+### Timing and replay consistency
+
+After rebuilding and restarting the research game, run either or both:
+
+```sh
+.venv/bin/python tools/rl/scripts/simulator_checks.py --checkpoint "$MODEL" --ticks 500
+.venv/bin/python tools/rl/scripts/simulator_checks.py --replay "$REPLAY" --batches 256 256 64
+```
+
+The benchmark warms up 25 ticks, then measures 50 independent no-step
+acknowledgements and synchronous Marth vs CPU Lloyd steps per transport.
+Engine time is the AIR millisecond timer from synchronous frame entry to the
+tick callback, before reply construction. Policy time excludes observation
+building. Other time includes scheduling, serialization, communication and
+environment work. The no-step RTT is a separate control, not an additive cost.
+
+Repeat `--replay` for multiple two-player files. Each batch size starts a fresh
+native playback. The first is the reference; repeats must match frame count,
+tick sequence, pause/end flags and all decoded fighter fields by player ID.
+The first mismatch fails the command. This checks recorded precision, not
+hidden state. Replay speed includes startup and episode transfer.
+
 Run either command after starting a match in the research build:
 
 ```sh
@@ -185,6 +274,35 @@ the research game. Omit `--cache-only` on the first capture. The new
 `-moves` cache stores replay-local labels, remapped for each training split.
 Playback automatically selects the saved layout. Older captures and
 checkpoints still work for models without this option.
+
+### GRU size and Weights & Biases
+
+`--residual-head` selects a residual autoregressive controller instead of the
+additive `--autoregressive` head. It implies autoregression and keeps the same
+button order. Each tick starts with a fresh 128-value projection of the GRU.
+Each button reads that vector and its own previous bit. Its demonstrated
+(training) or generated (playback) choice adds a learned vector before the
+next prediction. Updates start at zero. The game still receives one mask.
+Playback reads the head type from the checkpoint.
+
+Defaults are `--hidden-size 256 --layers 2`, including for older checkpoints.
+For a wider run add `--gru-epochs 8 --hidden-size 512 --layers 2` to training
+(replace any existing epoch option). Playback reads dimensions automatically.
+
+Add `--save-best` to keep the earliest GRU epoch with the lowest teacher-forced
+holdout BCE as `model.best.pt` alongside the final `model.pt`. This works
+without W&B. That replay is now validation data for checkpoint selection;
+use separate games to assess playing strength.
+
+Logging is optional. From the repo root install `pip install -e './python[rl,tracking]'`.
+Run `wandb login` for online tracking or set `WANDB_MODE=offline` for local
+logging. Add `--wandb-project ssf2-bc` to GRU training; set `WANDB_NAME` to
+label the run. Sync a local run later with `wandb sync <offline-run-directory>`.
+Each epoch logs train and holdout BCE (teacher-forced), deterministic holdout
+exact mask, micro-F1 and new-press counts, precision and recall (undefined
+ratios omitted). Decisions use human previous inputs but generated same-tick
+buttons. These are not live match metrics. Replay files and checkpoints are
+not logged as artifacts.
 
 ```sh
 .venv/bin/python tools/rl/scripts/behavioral_clone.py train TRAIN.ssfrec HOLDOUT.ssfrec combined.pt \

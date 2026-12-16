@@ -41,7 +41,8 @@ class SSF2Env(gym.Env):
                  state_transport: str = "json",
                  stage: Union[str, Stage] = "finaldestination",
                  lives: int = 99,
-                 render_controls: int = 0) -> None:
+                 render_controls: int = 0,
+                 coalesce_inputs: bool = False) -> None:
 
         self._host, self._port, self.auto_launch = host, port, auto_launch;
         self.lockstep = bool(lockstep)
@@ -50,6 +51,9 @@ class SSF2Env(gym.Env):
         if lockstep_mode == "synchronous" and not self.lockstep:
             raise ValueError("lockstep_mode='synchronous' requires lockstep=True")
         self.lockstep_mode, self.state_transport = lockstep_mode, state_transport;
+        if coalesce_inputs and lockstep_mode != "synchronous":
+            raise ValueError("coalesce_inputs requires synchronous lockstep")
+        self.coalesce_inputs = coalesce_inputs
 
         self.max_episode_frames, self.step_timeout, self.reward_scale, self.ko_bonus = max_episode_frames, step_timeout, reward_scale, ko_bonus
         self.config, self.stage, self.lives, self.render_controls = config, stage, lives, int(render_controls)
@@ -148,12 +152,16 @@ class SSF2Env(gym.Env):
         if self.lockstep and not self._lockstep_paused:
             raise BridgeError("lockstep environment is not paused; call reset()")
         masks = self._resolve_masks(prev, action)
-        for player_id, mask in masks.items():
-            bridge.send_input(player_id, mask)
+        if not self.coalesce_inputs:
+            for player_id, mask in masks.items():
+                bridge.send_input(player_id, mask)
 
         self._last_masks = masks
         if self.lockstep:
-            request = bridge.step_frame_sync() if self.lockstep_mode == "synchronous" else bridge.step_frame();
+            if self.coalesce_inputs:
+                request = bridge.step_with_inputs(masks)
+            else:
+                request = bridge.step_frame_sync() if self.lockstep_mode == "synchronous" else bridge.step_frame()
             state = reply_state(bridge.wait_reply(request, "step_complete", self.step_timeout), "step")
             if state.get("frame") != prev["frame"] + 1:
                 raise BridgeError(f"lockstep step advanced from frame {prev['frame']} to {state.get('frame')}, expected {prev['frame'] + 1}")
