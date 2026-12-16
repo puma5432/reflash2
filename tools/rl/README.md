@@ -129,3 +129,25 @@ Run without `--cache-only` once: the old observations lack these IDs.
 The new `v1-states/` cache stores raw IDs, not learned vectors, and can be
 reused for subsequent runs. Playback selects the observation layout from
 the checkpoint. Without `--embed-states`, the original workflow is unchanged.
+
+### Conditional buttons and matchup context
+
+Two optional GRU flags work independently and reuse the same replay caches:
+
+- `--autoregressive` predicts right, left, up, down, dash, jump, then the
+  remaining buttons in native bit order. Each logit gets a learned additive
+  contribution from earlier pressed buttons. Training uses demonstrated
+  choices for the earlier bits only; evaluation and play use the model's
+  own choices. All 19 decisions still form one mask per tick. This is not
+  a hard constraint against opposing directions.
+- `--match-context` adds one-hot stage and opponent IDs from replay metadata.
+  The checkpoint stores training-only vocabularies. Unknown IDs give an
+  all-zero vector for that field. Live play defaults to the holdout stage
+  and Lloyd; `--stage` and `--opponent` set both the game and model context.
+
+```sh
+.venv/bin/python tools/rl/scripts/behavioral_clone.py train TRAIN.ssfrec HOLDOUT.ssfrec combined.pt \
+  --extra-train OTHER.ssfrec --mixed-opponents --gru-epochs 8 --embed-states \
+  --autoregressive --match-context --cache-dir ~/.cache/ssf2-bc --cache-only
+.venv/bin/python tools/rl/scripts/behavioral_clone.py play combined.pt --stage battlefield --opponent lloyd --temperature 1
+```

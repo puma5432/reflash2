@@ -176,34 +176,93 @@ def ratio(numerator: int, denominator: int, spec: str = ".1%") -> str:
     return format(numerator / denominator, spec) if denominator else "n/a"
 
 
+def match_vocab(matches: list[tuple[str, str]]) -> dict[str, list[str]]:
+    return {"stages": sorted({s for s, _ in matches}),
+            "opponents": sorted({c for _, c in matches})}
+
+
+def match_features(vocab: dict[str, list[str]], stage: str, opponent: str) -> torch.Tensor:
+    return torch.tensor([s == stage for s in vocab["stages"]] +
+                        [c == opponent for c in vocab["opponents"]], dtype=torch.float32)
+
+
+def choose(logits: torch.Tensor, temperature: float, generator: torch.Generator | None) -> torch.Tensor:
+    if temperature:
+        return torch.bernoulli(torch.sigmoid(logits / temperature), generator=generator)
+    return (logits >= 0).float()
+
+
+class ButtonDependencies(nn.Module):
+    """Condition each button's logit on earlier choices within the same tick."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        names = [BIT_NAMES[b] for b in BITS]
+        first = ["RIGHT", "LEFT", "UP", "DOWN", "DASH", "JUMP"]
+        self.order = [names.index(n) for n in first + [n for n in names if n not in first]]
+        self.weights = nn.Parameter(torch.zeros(len(BITS), len(BITS)))
+
+    def forward(self, base: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        # Strictly lower triangular: no access to the current or later labels.
+        offsets = nn.functional.linear(targets[..., self.order], self.weights.tril(-1))
+        logits = base.clone()
+        logits[..., self.order] += offsets
+        return logits
+
+    def generate(self, base: torch.Tensor, temperature: float,
+                 generator: torch.Generator | None) -> torch.Tensor:
+        result = torch.empty_like(base)
+        ordered = torch.zeros_like(base)
+        for i, button in enumerate(self.order):
+            logit = base[..., button] + (ordered[..., :i] * self.weights[i, :i]).sum(-1)
+            ordered[..., i] = choose(logit, temperature, generator)
+            result[..., button] = ordered[..., i]
+        return result
+
+
 class GRUPolicy(nn.Module):
-    def __init__(self, embed_states: bool = False) -> None:
+    def __init__(self, embed_states: bool = False, *, autoregressive: bool = False,
+                 context_dim: int = 0) -> None:
         super().__init__()
         self.state_embedding = nn.Embedding(STATE_COUNT, EMBED_DIM) if embed_states else None
         width = OBS_DIM + len(BITS) + (2 * EMBED_DIM if embed_states else 0)
-        self.gru = nn.GRU(width, 256, num_layers=2, batch_first=True)
+        self.gru = nn.GRU(width + context_dim, 256, num_layers=2, batch_first=True)
         self.head = nn.Linear(256, len(BITS))
+        self.dependencies = ButtonDependencies() if autoregressive else None
 
     def forward(self, inputs: torch.Tensor, hidden: torch.Tensor | None = None
                 ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.state_embedding is not None:
-            obs, ids, buttons = inputs.split([OBS_DIM, 2, len(BITS)], dim=-1)
+            obs = inputs[..., :OBS_DIM]
+            ids = inputs[..., OBS_DIM:OBS_DIM + 2]
+            buttons = inputs[..., OBS_DIM + 2:]
             embedded = self.state_embedding(ids.long()).flatten(-2)
             inputs = torch.cat((obs, embedded, buttons), dim=-1)
         outputs, hidden = self.gru(inputs, hidden)
         return self.head(outputs), hidden
 
+    def generate(self, logits: torch.Tensor, temperature: float = 0,
+                 generator: torch.Generator | None = None) -> torch.Tensor:
+        if self.dependencies is not None:
+            return self.dependencies.generate(logits, temperature, generator)
+        return choose(logits, temperature, generator)
 
-def sequence_inputs(pairs: ReplayPairs) -> torch.Tensor:
+
+def sequence_inputs(pairs: ReplayPairs, context: torch.Tensor | None = None) -> torch.Tensor:
     x, _, previous, _ = pairs
-    return torch.cat((x, torch.from_numpy(previous).float()), dim=-1)
+    parts = [x, torch.from_numpy(previous).float()]
+    if context is not None:
+        parts.append(context.expand(len(x), -1))
+    return torch.cat(parts, dim=-1)
 
 
-def sequence_windows(training: list[ReplayPairs], length: int = 80
+def sequence_windows(training: list[ReplayPairs], length: int = 80,
+                     contexts: list[torch.Tensor] | None = None
                      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     windows = []
-    for pairs in training:
-        rows = torch.cat((sequence_inputs(pairs), pairs[1]), dim=-1)
+    for i, pairs in enumerate(training):
+        inputs = sequence_inputs(pairs, contexts[i] if contexts is not None else None)
+        rows = torch.cat((inputs, pairs[1]), dim=-1)
         windows.extend(rows.split(length))
     padded = nn.utils.rnn.pad_sequence(windows, batch_first=True)
     valid = torch.arange(padded.size(1))[None, :] < torch.tensor([len(w) for w in windows])[:, None]
@@ -211,10 +270,18 @@ def sequence_windows(training: list[ReplayPairs], length: int = 80
 
 
 def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: list[str],
-              holdout_name: str, checkpoint: Path, epochs: int) -> None:
-    inputs, targets, valid = sequence_windows(training)
+              holdout_name: str, checkpoint: Path, epochs: int, *, autoregressive: bool = False,
+              opponents: list[str] | None = None) -> None:
+    vocab = contexts = val_context = None
+    if opponents is not None:
+        matches = [(pairs[3], opp) for pairs, opp in zip(training, opponents, strict=True)]
+        vocab = match_vocab(matches)
+        contexts = [match_features(vocab, *match) for match in matches]
+        val_context = match_features(vocab, holdout[3], "lloyd")
+    inputs, targets, valid = sequence_windows(training, contexts=contexts)
     embed_states = training[0][0].shape[1] == len(STATE_FEATURES)
-    model = GRUPolicy(embed_states)
+    model = GRUPolicy(embed_states, autoregressive=autoregressive,
+                      context_dim=0 if val_context is None else val_context.numel())
     optimizer = torch.optim.Adam(model.parameters(), lr=0.0003)
     loss_fn = nn.BCEWithLogitsLoss()
     count = int(valid.sum())
@@ -225,6 +292,8 @@ def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: li
         for batch in torch.randperm(len(inputs)).split(32):
             optimizer.zero_grad()
             logits, _ = model(inputs[batch])
+            if model.dependencies is not None:
+                logits = model.dependencies(logits, targets[batch])
             mask = valid[batch]
             loss = loss_fn(logits[mask], targets[batch][mask])
             loss.backward()
@@ -235,10 +304,11 @@ def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: li
 
     model.eval()
     with torch.inference_mode():
-        logits, _ = model(sequence_inputs(holdout).unsqueeze(0))
+        logits, _ = model(sequence_inputs(holdout, val_context).unsqueeze(0))
         print("Holdout with human input history, deterministic threshold:")
-        compare((logits[0] >= 0).numpy(), holdout[2], holdout[1].numpy().astype(bool))
+        compare(model.generate(logits[0]).bool().numpy(), holdout[2], holdout[1].numpy().astype(bool))
     torch.save({"architecture": "gru", "epochs": epochs, "weights": model.state_dict(),
+                "autoregressive": autoregressive, "match_vocab": vocab,
                 "features": STATE_FEATURES if embed_states else FEATURE_NAMES,
                 "bits": BITS.tolist(), "stage": holdout[3],
                 "train_replays": train_names, "holdout_replay": holdout_name}, checkpoint)
@@ -248,7 +318,9 @@ def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: li
 def train(train_paths: list[Path], test_path: Path, checkpoint: Path, *,
           mixed_opponents: bool = False, cache_dir: Path | None = None,
           cache_only: bool = False, gru_epochs: int | None = None,
-          embed_states: bool = False) -> None:
+          embed_states: bool = False, autoregressive: bool = False, match_context: bool = False) -> None:
+    if (autoregressive or match_context) and gru_epochs is None:
+        raise ValueError("--autoregressive and --match-context require --gru-epochs")
     if embed_states and gru_epochs is None:
         raise ValueError("--embed-states requires --gru-epochs")
     if gru_epochs is not None and gru_epochs < 1:
@@ -308,7 +380,10 @@ def train(train_paths: list[Path], test_path: Path, checkpoint: Path, *,
             env.close()
     names = [path.name for path in train_paths]
     if gru_epochs is not None:
-        train_gru(datasets[:-1], datasets[-1], names, test_path.name, checkpoint, gru_epochs)
+        opponents = ([next(c for c in replay.characters if c != "marth")
+                      for _, replay, _, _ in captures[1:]] if match_context else None)
+        train_gru(datasets[:-1], datasets[-1], names, test_path.name, checkpoint, gru_epochs,
+                  autoregressive=autoregressive, opponents=opponents)
     else:
         train_collected(datasets[:-1], datasets[-1], names, test_path.name, checkpoint)
 
@@ -346,12 +421,14 @@ def train_collected(
     print(f"Saved {checkpoint}")
 
 
-def load_policy(checkpoint: Path, temperature: float = 0.0, seed: int = 0):
-    policy, stage, _ = _load_player(checkpoint, temperature, seed)
+def load_policy(checkpoint: Path, temperature: float = 0.0, seed: int = 0, *,
+                stage: str | None = None, opponent: str = "lloyd"):
+    policy, stage, _ = _load_player(checkpoint, temperature, seed, stage=stage, opponent=opponent)
     return policy, stage
 
 
-def _load_player(checkpoint: Path, temperature: float, seed: int):
+def _load_player(checkpoint: Path, temperature: float, seed: int, *,
+                 stage: str | None = None, opponent: str = "lloyd"):
     if not np.isfinite(temperature) or temperature < 0:
         raise ValueError("Temperature must be finite and nonnegative")
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
@@ -360,8 +437,12 @@ def _load_player(checkpoint: Path, temperature: float, seed: int):
         raise ValueError("Checkpoint uses an unsupported action or observation layout")
     output_bits = np.asarray(saved["bits"], dtype=np.int64)
     architecture = saved.get("architecture", "mlp")
+    stage = stage if stage is not None else saved["stage"]
+    vocab = saved.get("match_vocab")
+    context = match_features(vocab, stage, opponent) if vocab is not None else torch.empty(0)
     if architecture == "gru" and saved["bits"] == BITS.tolist():
-        model = GRUPolicy(embed_states)
+        model = GRUPolicy(embed_states, autoregressive=saved.get("autoregressive", False),
+                          context_dim=context.numel())
     elif architecture == "mlp" and not embed_states:
         model = make_model(len(output_bits))
     else:
@@ -377,22 +458,19 @@ def _load_player(checkpoint: Path, temperature: float, seed: int):
         nonlocal hidden, previous
         x = features(obs)
         if isinstance(model, GRUPolicy):
-            output, hidden = model(torch.cat((x, previous)).view(1, 1, -1), hidden)
-            logits = output[0, 0]
+            output, hidden = model(torch.cat((x, previous, context)).view(1, 1, -1), hidden)
+            previous = model.generate(output[0, 0], temperature, generator)
         else:
-            logits = model(x)
-        if temperature:
-            previous = torch.bernoulli(torch.sigmoid(logits / temperature), generator=generator)
-        else:
-            previous = (logits >= 0).float()
+            previous = choose(model(x), temperature, generator)
         return int(output_bits[previous.bool().numpy()].sum())
 
-    return policy, saved["stage"], state_observation if embed_states else build_obs
+    return policy, stage, state_observation if embed_states else build_obs
 
 
 def play(checkpoint: Path, max_ticks: int, cpu_level: int, visible: bool,
-         temperature: float = 0.0, seed: int = 0) -> None:
-    predict, stage, builder = _load_player(checkpoint, temperature, seed)
+         temperature: float = 0.0, seed: int = 0, *, stage: str | None = None,
+         opponent: str = "lloyd") -> None:
+    predict, stage, builder = _load_player(checkpoint, temperature, seed, stage=stage, opponent=opponent)
     masks: Counter[int] = Counter()
 
     def policy(obs: np.ndarray) -> int:
@@ -400,7 +478,7 @@ def play(checkpoint: Path, max_ticks: int, cpu_level: int, visible: bool,
         masks[mask] += 1
         return mask
 
-    env = SSF2Env(players={1: PolicyBot("marth", policy, observation_builder=builder), 2: CPU("lloyd", cpu_level)},
+    env = SSF2Env(players={1: PolicyBot("marth", policy, observation_builder=builder), 2: CPU(opponent, cpu_level)},
                   lockstep=True, lockstep_mode="render" if visible else "synchronous",
                   stage=stage, step_timeout=10, lives=1, max_episode_frames=max_ticks)
     try:
@@ -415,8 +493,8 @@ def play(checkpoint: Path, max_ticks: int, cpu_level: int, visible: bool,
             info = next_info
             if done or capped:
                 break
-        print(f"Live: {sum(masks.values()):,} ticks vs. Lloyd CPU {cpu_level}; "
-              f"stocks Marth–Lloyd {info['me']['stocks']}–{info['opp']['stocks']}; "
+        print(f"Live: {sum(masks.values()):,} ticks vs. {opponent.title()} CPU {cpu_level}; "
+              f"stocks Marth–{opponent.title()} {info['me']['stocks']}–{info['opp']['stocks']}; "
               f"damage taken {damage[0]:.1f}–{damage[1]:.1f}; closest horizontal gap {closest:.1f}")
         print("Most-used masks:", ", ".join(f"{describe_mask(m)} ({n})" for m, n in masks.most_common(5)))
     finally:
@@ -431,6 +509,8 @@ def main() -> None:
     training.add_argument("holdout_replay", type=Path)
     training.add_argument("checkpoint", type=Path)
     training.add_argument("--gru-epochs", type=int, help="train a GRU instead of the default MLP")
+    training.add_argument("--autoregressive", action="store_true", help="condition buttons on earlier same-tick choices")
+    training.add_argument("--match-context", action="store_true", help="include stage and opponent identity")
     training.add_argument("--embed-states", action="store_true",
                           help="learn embeddings of both fighters' action states (GRU only)")
     training.add_argument("--extra-train", type=Path, action="append", default=[],
@@ -443,6 +523,8 @@ def main() -> None:
                           help="require every replay to be cached; never launch the game")
     live = commands.add_parser("play")
     live.add_argument("checkpoint", type=Path)
+    live.add_argument("--stage", help="stage ID (default: holdout stage)")
+    live.add_argument("--opponent", default="lloyd", help="CPU character ID")
     live.add_argument("--temperature", type=float, default=0.0, help="0 thresholds; positive samples")
     live.add_argument("--seed", type=int, default=0, help="controller sampling seed")
     live.add_argument("--max-ticks", type=int, default=3600)
@@ -455,12 +537,13 @@ def main() -> None:
                 parser.error("--cache-only requires --cache-dir")
             train([args.train_replay, *args.extra_train], args.holdout_replay, args.checkpoint,
                   mixed_opponents=args.mixed_opponents, cache_dir=args.cache_dir,
-                  cache_only=args.cache_only, gru_epochs=args.gru_epochs, embed_states=args.embed_states)
+                  cache_only=args.cache_only, gru_epochs=args.gru_epochs, embed_states=args.embed_states,
+                  autoregressive=args.autoregressive, match_context=args.match_context)
         else:
             if args.max_ticks < 1:
                 parser.error("--max-ticks must be positive")
             play(args.checkpoint, args.max_ticks, args.cpu_level, args.visible,
-                 args.temperature, args.seed)
+                 args.temperature, args.seed, stage=args.stage, opponent=args.opponent)
     finally:
         stop_game()
 
