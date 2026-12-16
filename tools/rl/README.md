@@ -145,6 +145,33 @@ Two optional GRU flags work independently and reuse the same replay caches:
   all-zero vector for that field. Live play defaults to the holdout stage
   and Lloyd; `--stage` and `--opponent` set both the game and model context.
 
+Two more optional GRU flags can be combined with either of the above:
+
+- `--fixed-settings` keeps `TAP_JUMP`, `DT_DASH` and `AUTO_DASH` as
+  conditioning inputs, not targets. Each replay must have constant settings.
+  The model predicts 16 gameplay bits. Live play locks the most frequent
+  complete profile by training ticks, saved with the checkpoint. Offline
+  evaluation uses the demonstrator's profile, not a translated input stream.
+- `--stateful` shuffles groups of replays, not individual windows. The GRU
+  carries memory forward within each replay, detaching gradients every 80
+  ticks. Finished replays drop out of the batch; their memory is never reused.
+
+### Mirroring and ledge awareness
+
+- `--mirror` adds a separate reflected training sequence for each Battlefield,
+  Battlefield 2 or Waiting Room replay. It reflects both fighters about the
+  ledge midpoint, swaps horizontal inputs including C-stick in history and
+  labels, and never augments the holdout. Other stages keep their originals.
+- `--geometry` adds signed distances from both ledges, height above the hang
+  line and a horizontal outside flag for each fighter. These use measured
+  static hang positions, not a collision map or a scripted recovery rule.
+  Supported stages are listed in `LEDGES` in `scripts/behavioral_clone.py`.
+  Unmeasured stages raise an error when geometry is enabled.
+
+Both flags require `--gru-epochs`. Either uses unclipped fighter positions
+scaled by 400, with a separate `-unclipped` cache suffix. Omit `--cache-only`
+on the first run. Mirrors and geometry are derived after loading the cache.
+
 ```sh
 .venv/bin/python tools/rl/scripts/behavioral_clone.py train TRAIN.ssfrec HOLDOUT.ssfrec combined.pt \
   --extra-train OTHER.ssfrec --mixed-opponents --gru-epochs 8 --embed-states \

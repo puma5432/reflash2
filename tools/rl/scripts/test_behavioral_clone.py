@@ -5,6 +5,89 @@ torch = pytest.importorskip("torch")
 import behavioral_clone as bc
 
 
+def test_mirror_offset_stage_and_directional_labels():
+    x = torch.zeros(2, len(bc.STATE_FEATURES))
+    x[:, 0] = .25
+    x[:, 16] = 1.5
+    x[:, 2] = .1
+    x[:, 4] = 1
+    x[:, 20] = -1
+    x[:, 32] = 1
+    x[:, 35] = 1
+    x[:, -2:] = 9
+    names = [bc.BIT_NAMES[b] for b in bc.BITS]
+    prev = np.zeros((2, len(names)), dtype=bool)
+    prev[:, names.index("LEFT")] = True
+    y = torch.zeros(2, len(names))
+    y[:, names.index("C_RIGHT")] = 1
+    pairs = x, y, prev, "waitingroom"
+    mx, my, mp, stage = bc.mirror_replay(pairs)
+    assert mx[0, 0].item() == pytest.approx((150.6 + 661.8 - 100) / 400)
+    assert mx[0, 2].item() == pytest.approx(-.1)
+    assert mx[0, [4, 20, 32, 35, 38]].tolist() == [-1, 1, -1, 1, 9]
+    assert mp[:, names.index("RIGHT")].all() and my[:, names.index("C_LEFT")].all()
+    g = bc.ledge_features(x, stage)
+    assert g.shape == (2, 8) and g[0, 3] == 1 and g[0, 7] == 0
+    torch.testing.assert_close(bc.ledge_features(mx, stage), g[:, [1, 0, 2, 3, 5, 4, 6, 7]])
+    restored = bc.mirror_replay((mx, my, mp, stage))
+    torch.testing.assert_close(restored[0], x)
+    torch.testing.assert_close(restored[1], y)
+    np.testing.assert_array_equal(restored[2], prev)
+    with pytest.raises(ValueError, match="Mirroring"):
+        bc.mirror_replay((x, y, prev, "smashville"))
+
+
+def test_geometry_train_and_reload(tmp_path):
+    x = torch.zeros(10, len(bc.STATE_FEATURES))
+    bc.unclip_positions(x[0].numpy(), {"chars": [{"id": 1, "x": 700, "y": 200},
+                                               {"id": 2, "x": 120, "y": 500}]}, 2)
+    assert x[0, 16] == 1.75 and x[0, 1] == 1.25
+    y = torch.zeros(10, len(bc.BITS))
+    pair = x, y, y.bool().numpy(), "waitingroom"
+    cp = tmp_path / "geo.pt"
+    bc.train_gru([pair], pair, ["train"], "test", cp, 1, opponents=["lloyd"],
+                 mirror=True, geometry=True, stateful=True, fixed_settings=True)
+    predict, stage = bc.load_policy(cp)
+    assert stage == "waitingroom" and isinstance(predict(x[0].numpy()), int)
+    with pytest.raises(ValueError, match="ledges"):
+        bc.load_policy(cp, stage="unknown")
+
+
+def test_stateful_training_and_fixed_settings(tmp_path, monkeypatch):
+    def replay(n, setting):
+        prev = np.zeros((n, len(bc.BITS)), dtype=bool)
+        prev[:, bc.BITS == setting] = True
+        return torch.zeros(n, bc.OBS_DIM), torch.tensor(prev).float(), prev, "battlefield"
+
+    calls = []
+    forward = bc.GRUPolicy.forward
+
+    def trace(self, inputs, hidden=None):
+        output, final = forward(self, inputs, hidden)
+        if self.training:
+            calls.append((inputs, hidden, final.detach()))
+        return output, final
+
+    monkeypatch.setattr(bc.GRUPolicy, "forward", trace)
+    checkpoint = tmp_path / "fixed.pt"
+    setting = int(bc.SETTING_BITS[0])
+    holdout = replay(200, 0)
+    bc.train_gru([replay(81, setting), replay(10, 0)], holdout, ["a", "b"], "c",
+                 checkpoint, 2, stateful=True, fixed_settings=True, autoregressive=True)
+    assert len(calls) == 4
+    for first, second in zip(calls[::2], calls[1::2]):
+        assert first[1] is None
+        lane = int(first[0][:, 0, bc.OBS_DIM:].sum(1).argmax())
+        assert not second[1].requires_grad
+        torch.testing.assert_close(second[1], first[2][:, lane:lane + 1])
+    predict, _ = bc.load_policy(checkpoint, temperature=1)
+    for _ in range(20):
+        assert predict(np.zeros(bc.OBS_DIM, np.float32)) & int(bc.SETTING_BITS.sum()) == setting
+    holdout[1][-1, ~bc.GAMEPLAY_COLUMNS] = 1
+    with pytest.raises(ValueError, match="constant"):
+        bc.controller_profile(holdout)
+
+
 def test_causal_buttons_and_generation():
     head = bc.ButtonDependencies()
     with torch.no_grad():
