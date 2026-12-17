@@ -370,11 +370,48 @@ class ResidualButtons(nn.Module):
         return self._decode(base, None, temperature, generator)
 
 
+class TransformerLikeBlock(nn.Module):
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        self.lstm = nn.LSTM(width, width, batch_first=True)
+        projection = nn.Linear(4 * width, width)
+        nn.init.zeros_(projection.weight)
+        nn.init.zeros_(projection.bias)
+        self.ff = nn.Sequential(nn.LayerNorm(width, eps=1e-6), nn.Linear(width, 4 * width),
+                                nn.GELU(approximate="tanh"), projection)
+
+    def forward(self, x: torch.Tensor, state: torch.Tensor | None
+                ) -> tuple[torch.Tensor, torch.Tensor]:
+        carry = None if state is None else (state[:1].contiguous(), state[1:].contiguous())
+        temporal, (h, c) = self.lstm(x, carry)
+        x = x + temporal
+        return x + self.ff(x), torch.cat((h, c), dim=0)
+
+
+class TransformerLike(nn.Module):
+    """Slippi-AI-style recurrent residual stack, with batch on state axis 1."""
+
+    def __init__(self, input_size: int, width: int, layers: int) -> None:
+        super().__init__()
+        self.encoder = nn.Linear(input_size, width)
+        self.blocks = nn.ModuleList(TransformerLikeBlock(width) for _ in range(layers))
+
+    def forward(self, inputs: torch.Tensor, hidden: torch.Tensor | None = None
+                ) -> tuple[torch.Tensor, torch.Tensor]:
+        x = self.encoder(inputs)
+        states = []
+        for i, block in enumerate(self.blocks):
+            # Pack h,c per layer so the same lane selection works for both backbones.
+            x, state = block(x, None if hidden is None else hidden[2*i:2*i+2])
+            states.append(state)
+        return x, torch.cat(states, dim=0)
+
+
 class GRUPolicy(nn.Module):
     def __init__(self, embed_states: bool = False, *, autoregressive: bool = False,
                  context_dim: int = 0, fixed_settings: bool = False, motion_size: int = 0,
                  hidden_size: int = 256, layers: int = 2, residual_head: bool = False,
-                 geometry: bool = False) -> None:
+                 geometry: bool = False, tx_like: bool = False) -> None:
         super().__init__()
         self.state_embedding = nn.Embedding(STATE_COUNT, EMBED_DIM) if embed_states else None
         width = OBS_DIM + len(BITS) + (2 * EMBED_DIM if embed_states else 0)
@@ -385,8 +422,12 @@ class GRUPolicy(nn.Module):
             self.motion_embedding = nn.Embedding(motion_size, EMBED_DIM, padding_idx=0)
             width += 4 * EMBED_DIM + 2
         self.previous_start = width - len(BITS) + (8 if geometry else 0)
-        self.gru = nn.GRU(self.previous_start + len(BITS) + context_dim, hidden_size,
-                          num_layers=layers, batch_first=True)
+        input_size = self.previous_start + len(BITS) + context_dim
+        if tx_like:
+            self.tx = TransformerLike(input_size, hidden_size, layers)
+        else:
+            self.tx = None
+            self.gru = nn.GRU(input_size, hidden_size, num_layers=layers, batch_first=True)
         bits = GAME_BITS if fixed_settings else BITS
         self.fixed_settings = fixed_settings
         self.head = nn.Linear(hidden_size, ResidualButtons.width if residual_head else len(bits))
@@ -404,7 +445,8 @@ class GRUPolicy(nn.Module):
                 motion = self.motion_embedding(buttons[..., :4].long()).flatten(-2)
                 buttons = torch.cat((motion, buttons[..., 4:]), dim=-1)
             inputs = torch.cat((obs, embedded, buttons), dim=-1)
-        outputs, hidden = self.gru(inputs, hidden)
+        backbone = self.tx if self.tx is not None else self.gru
+        outputs, hidden = backbone(inputs, hidden)
         base = self.head(outputs)
         if isinstance(self.dependencies, ResidualButtons):
             previous = inputs[..., self.previous_start:self.previous_start + len(BITS)]
@@ -499,7 +541,8 @@ def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: li
               stateful: bool = False, mirror: bool = False, geometry: bool = False,
               motion_vocab: dict[str, int] | None = None, wandb_project: str | None = None,
               hidden_size: int = 256, layers: int = 2, save_best: bool = False,
-              residual_head: bool = False) -> None:
+              residual_head: bool = False, tx_like: bool = False) -> None:
+    architecture = "tx_like" if tx_like else "gru"
     autoregressive = autoregressive or residual_head
     original_count = len(training)
     if mirror:
@@ -541,12 +584,12 @@ def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: li
     model = GRUPolicy(embed_states, autoregressive=autoregressive, fixed_settings=fixed_settings,
                       hidden_size=hidden_size, layers=layers,
                       motion_size=len(motion_vocab) + 1 if motion_vocab else 0,
-                      geometry=geometry, residual_head=residual_head,
+                      geometry=geometry, residual_head=residual_head, tx_like=tx_like,
                       context_dim=0 if val_context is None else val_context.numel())
     optimizer = torch.optim.Adam(model.parameters(), lr=0.0003)
     loss_fn = nn.BCEWithLogitsLoss()
     count = int(valid.sum())
-    print(f"GRU: {sum(p.numel() for p in model.parameters()):,} parameters; "
+    print(f"{architecture.upper()}: {sum(p.numel() for p in model.parameters()):,} parameters; "
           f"{count:,} pairs from {len(training)} replays")
     def train_epoch() -> float:
         model.train()
@@ -568,7 +611,7 @@ def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: li
             total += loss.item() * int(mask.sum())
         return total / count
 
-    config = dict(hidden_size=hidden_size, layers=layers, epochs=epochs, seed=torch.initial_seed(),
+    config = dict(architecture=architecture, hidden_size=hidden_size, layers=layers, epochs=epochs, seed=torch.initial_seed(),
                   parameters=sum(p.numel() for p in model.parameters()), pairs=count,
                   train_replays=original_count, sequences=len(training), unroll=length,
                   batch_size=32, learning_rate=optimizer.param_groups[0]["lr"],
@@ -583,7 +626,7 @@ def train_gru(training: list[ReplayPairs], holdout: ReplayPairs, train_names: li
 
     def save(path: Path, epoch: int, bce: float) -> None:
         torch.save({
-            "architecture": "gru", "epochs": epoch, "weights": model.state_dict(),
+            "architecture": architecture, "epochs": epoch, "weights": model.state_dict(),
             "holdout_bce": bce, "hidden_size": hidden_size, "layers": layers,
             "autoregressive": autoregressive, "residual_head": residual_head, "match_vocab": vocab,
             "features": MOVE_FEATURES if motion_vocab else STATE_FEATURES if embed_states else FEATURE_NAMES,
@@ -636,7 +679,9 @@ def train(train_paths: list[Path], test_path: Path, checkpoint: Path, *,
           fixed_settings: bool = False, stateful: bool = False,
           mirror: bool = False, geometry: bool = False, embed_moves: bool = False,
           wandb_project: str | None = None, hidden_size: int = 256, layers: int = 2,
-          save_best: bool = False, residual_head: bool = False) -> None:
+          save_best: bool = False, residual_head: bool = False, tx_like: bool = False) -> None:
+    if tx_like and gru_epochs is None:
+        raise ValueError("--tx-like requires --gru-epochs")
     if residual_head and gru_epochs is None:
         raise ValueError("--residual-head requires --gru-epochs")
     if save_best and gru_epochs is None:
@@ -733,7 +778,7 @@ def train(train_paths: list[Path], test_path: Path, checkpoint: Path, *,
                   fixed_settings=fixed_settings, stateful=stateful, mirror=mirror, geometry=geometry,
                   motion_vocab=motion_vocab, wandb_project=wandb_project,
                   hidden_size=hidden_size, layers=layers, save_best=save_best,
-                  residual_head=residual_head)
+                  residual_head=residual_head, tx_like=tx_like)
     else:
         train_collected(datasets[:-1], datasets[-1], names, test_path.name, checkpoint)
 
@@ -796,22 +841,24 @@ def restore_model(saved: dict, stage: str | None, opponent: str):
         raise ValueError("Invalid checkpoint motion vocabulary")
     profile = saved.get("settings_mask")
     fixed = profile is not None
+    architecture = saved.get("architecture", "mlp")
+    recurrent = architecture in ("gru", "tx_like")
     if fixed and (type(profile) is not int or profile & ~int(SETTING_BITS.sum())
-                  or saved.get("architecture") != "gru"):
+                  or not recurrent):
         raise ValueError("Invalid fixed controller profile")
     layouts = (GAME_BITS.tolist(),) if fixed else (BITS.tolist(), LEGACY_BITS)
     if saved["bits"] not in layouts or not (embed_states or saved["features"] == FEATURE_NAMES):
         raise ValueError("Checkpoint uses an unsupported action or observation layout")
     output_bits = np.asarray(saved["bits"], dtype=np.int64)
-    architecture = saved.get("architecture", "mlp")
     stage = stage if stage is not None else saved["stage"]
     geometry = saved.get("geometry", False)
     if geometry and stage not in LEDGES:
         raise ValueError(f"No measured ledges for {stage}")
     vocab = saved.get("match_vocab")
     context = match_features(vocab, stage, opponent) if vocab is not None else torch.empty(0)
-    if architecture == "gru" and (fixed or saved["bits"] == BITS.tolist()):
+    if recurrent and (fixed or saved["bits"] == BITS.tolist()):
         model = GRUPolicy(embed_states, autoregressive=saved.get("autoregressive", False),
+                          tx_like=architecture == "tx_like",
                           hidden_size=saved.get("hidden_size", 256), layers=saved.get("layers", 2),
                           motion_size=len(motion_vocab) + 1 if motion_vocab else 0,
                           geometry=geometry, residual_head=saved.get("residual_head", False),
@@ -916,9 +963,10 @@ def main() -> None:
     training.add_argument("train_replay", type=Path)
     training.add_argument("holdout_replay", type=Path)
     training.add_argument("checkpoint", type=Path)
-    training.add_argument("--gru-epochs", type=int, help="train a GRU instead of the default MLP")
-    training.add_argument("--hidden-size", type=int, default=256, help="GRU units per layer")
-    training.add_argument("--layers", type=int, default=2, help="number of GRU layers")
+    training.add_argument("--gru-epochs", type=int, help="train a recurrent policy instead of the default MLP")
+    training.add_argument("--tx-like", action="store_true", help="use Slippi-style TransformerLike blocks instead of GRU")
+    training.add_argument("--hidden-size", type=int, default=256, help="recurrent width")
+    training.add_argument("--layers", type=int, default=2, help="number of recurrent layers")
     training.add_argument("--save-best", action="store_true", help="also save lowest holdout BCE GRU")
     training.add_argument("--wandb-project", help="log GRU training to this W&B project")
     training.add_argument("--autoregressive", action="store_true", help="condition buttons on earlier same-tick choices")
@@ -961,7 +1009,7 @@ def main() -> None:
                   fixed_settings=args.fixed_settings, stateful=args.stateful,
                   mirror=args.mirror, geometry=args.geometry, embed_moves=args.embed_moves,
                   wandb_project=args.wandb_project, hidden_size=args.hidden_size, layers=args.layers,
-                  save_best=args.save_best, residual_head=args.residual_head)
+                  save_best=args.save_best, residual_head=args.residual_head, tx_like=args.tx_like)
         else:
             if args.max_ticks < 1:
                 parser.error("--max-ticks must be positive")

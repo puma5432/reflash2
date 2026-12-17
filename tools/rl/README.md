@@ -36,9 +36,9 @@ WANDB_MODE=offline .venv/bin/python tools/rl/scripts/self_play.py "$MODEL" \
     marth-self-play.pt --games 10 --wandb-project ssf2-rl
 ```
 
-Use a fixed-settings supervised GRU and a new output path. One policy plays
+Use a fixed-settings supervised GRU or TransformerLike checkpoint and a new output path. One policy plays
 both sides on Battlefield with independent memory and sampling streams at
-temperature 1. The GRU and embeddings stay frozen. Each one-stock game
+temperature 1. The recurrent backbone and embeddings stay frozen. Each one-stock game
 contributes both trajectories to one REINFORCE update of the controller head
 and its dependencies. Reward is net positive damage inflicted divided by 100
 plus net stocks taken; P2 receives the opposite. Returns stop at KO or the
@@ -275,7 +275,16 @@ the research game. Omit `--cache-only` on the first capture. The new
 Playback automatically selects the saved layout. Older captures and
 checkpoints still work for models without this option.
 
-### GRU size and Weights & Biases
+### TransformerLike, recurrent size and Weights & Biases
+
+Add `--tx-like --gru-epochs 8 --hidden-size 128 --layers 3 --stateful
+--fixed-settings --autoregressive --save-best` to the training command for a
+[Slippi-AI TransformerLike](https://github.com/vladfi1/slippi-ai/blob/main/slippi_ai/jax/networks.py)
+backbone. Each block adds an LSTM output (not self-attention), then a
+pre-normalized 4x GELU feed-forward residual with a zero-initialized output.
+Both LSTM states carry across consecutive windows. The controller head is
+independent of this choice. Playback and self-play infer the architecture
+from the checkpoint; pass the `.best.pt` file to self-play after imitation.
 
 `--residual-head` selects a residual autoregressive controller instead of the
 additive `--autoregressive` head. It implies autoregression and keeps the same

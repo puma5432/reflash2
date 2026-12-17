@@ -11,12 +11,15 @@ def test_zero_sum_and_damage_reset():
     torch.testing.assert_close(sp.returns([0., 1.], .5), torch.tensor([[.5, 1.], [-.5, -1.]]))
 
 
+@pytest.mark.parametrize("tx_like", [False, True])
 @pytest.mark.parametrize("residual", [False, True])
-def test_shared_update(residual):
+def test_shared_update(residual, tx_like):
     bc = sp.bc
     model = bc.GRUPolicy(hidden_size=16, fixed_settings=True, autoregressive=True,
-                         residual_head=residual)
-    model.gru.requires_grad_(False)
+                         residual_head=residual, tx_like=tx_like)
+    model.requires_grad_(False)
+    model.head.requires_grad_(True)
+    model.dependencies.requires_grad_(True)
     saved = dict(settings_mask=0, bits=bc.GAME_BITS.tolist(), features=bc.FEATURE_NAMES)
     traces = [[], []]
     for i, trace in enumerate(traces):

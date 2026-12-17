@@ -62,13 +62,13 @@ def train(source: Path, output: Path, games: int, max_ticks: int, lr: float,
     saved = torch.load(source, map_location="cpu", weights_only=True)
     model, context, stage = bc.restore_model(saved, "battlefield", "marth")
     if not isinstance(model, bc.GRUPolicy) or not model.fixed_settings:
-        raise ValueError("Self-play requires a fixed-settings GRU")
+        raise ValueError("Self-play requires a fixed-settings GRU or TransformerLike policy")
     model.requires_grad_(False)
     model.head.requires_grad_(True)
     if model.dependencies is not None:
         model.dependencies.requires_grad_(True)
     optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=lr)
-    config = dict(algorithm="head-reinforce", games=games, max_ticks=max_ticks,
+    config = dict(algorithm="head-reinforce", architecture=saved["architecture"], games=games, max_ticks=max_ticks,
                   lr=lr, gamma=gamma, seed=seed, stage=stage, opponent="marth")
     output.parent.mkdir(parents=True, exist_ok=True)
     total_ticks = updates = 0

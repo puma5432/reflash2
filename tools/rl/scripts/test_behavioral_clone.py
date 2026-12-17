@@ -55,6 +55,37 @@ def test_tracked_gru_roundtrip(tmp_path, monkeypatch, residual):
     assert isinstance(predict(x[0].numpy()), int)
 
 
+def test_tx_like_streaming_and_lane_selection():
+    net = bc.TransformerLike(7, 16, 3)
+    x = torch.randn(3, 9, 7)
+    full, final = net(x)
+    prefix, state = net(x[:, :4])
+    lanes = [2, 0]
+    steps = []
+    state = state[:, lanes].detach()
+    for tick in x[lanes, 4:].split(1, dim=1):
+        out, state = net(tick, state)
+        steps.append(out)
+    torch.testing.assert_close(prefix, full[:, :4])
+    torch.testing.assert_close(torch.cat(steps, 1), full[lanes, 4:])
+    torch.testing.assert_close(state, final[:, lanes])
+    full.square().mean().backward()
+    for block in net.blocks:
+        assert block.lstm.weight_hh_l0.grad.abs().sum() > 0
+        assert block.ff[-1].weight.grad.abs().sum() > 0
+
+
+def test_tx_like_checkpoint(tmp_path):
+    path = tmp_path / "tx.pt"
+    y = torch.zeros(83, len(bc.BITS))
+    pair = torch.randn(83, bc.OBS_DIM), y, y.bool().numpy(), "battlefield"
+    bc.train_gru([pair], pair, ["a"], "b", path, 1, tx_like=True, stateful=True,
+                 fixed_settings=True, hidden_size=16, layers=3, autoregressive=True)
+    assert torch.load(path, weights_only=True)["architecture"] == "tx_like"
+    act, _ = bc.load_policy(path)
+    assert isinstance(act(pair[0][0].numpy()), int)
+
+
 def test_best_checkpoint_preserves_earlier_epoch_without_tracking(tmp_path, monkeypatch):
     cp = tmp_path / "model.pt"
     x = torch.zeros(4, bc.OBS_DIM)
