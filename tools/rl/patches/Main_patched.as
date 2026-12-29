@@ -21,6 +21,8 @@ package com.mcleodgaming.ssf2
    import flash.events.NativeWindowDisplayStateEvent;
    import flash.external.*;
    import flash.geom.*;
+   import flash.media.SoundMixer;
+   import flash.media.SoundTransform;
    import flash.net.*;
    import flash.system.*;
    import flash.text.*;
@@ -85,6 +87,7 @@ package com.mcleodgaming.ssf2
       {
          var myMenu:ContextMenu;
          super();
+         SoundMixer.soundTransform = new SoundTransform(0);
          Security.loadPolicyFile(MGNClient.POLICY_FILE);
          Utils.initializeUtilsClass();
          ROOT = this;
@@ -110,6 +113,10 @@ package com.mcleodgaming.ssf2
          this.contextMenu = myMenu;
          makeClassStringArr();
          ResourceManager.init();
+         if(Boolean(ResourceManager.poolHash["menu_news"]))
+         {
+            ResourceManager.poolHash["menu_news"].Type = Resource.EXTRA;
+         }
          MouseTracker.initializeMouseClass();
          MouseTracker.setAutoHide(ROOT.stage,true);
          Key.initializeKeyClass();

@@ -23,21 +23,92 @@ From the repository root, run:
 
 ```sh
 bash tools/rl/scripts/build_research_swf.sh
+bash tools/rl/scripts/build_research_swf.sh --1312 "/path/to/SSF2.app/Contents/Resources"
 ```
 
-The build replaces the four ActionScript classes in a working SWF, then deploys the patched SWF and `config/autostart.json` to `.macos/payload/`.
+The default build patches the 1.4.0.1 SWF and deploys it with `config/autostart.json` to `.macos/payload/`. Passing `--1312` instruments a standalone 1.3.1.2 macOS `Resources` directory into `.macos/payloads/1.3.1.2/` (defaulting to `$SSF2_1312_HOME` when set). Research builds mute Flash master audio (`SoundMixer`) at startup.
 
 ## Diagnostics
 
+### Offline Slippi transfer probe
+
+With the `rl` extra and `onnx` installed, run from the repository root:
+
+```sh
+PYTHONPATH=tools/rl/scripts .venv/bin/python -m slippi_probe \
+    models/marth_d18_ditto_v3.onnx ssf2.zip notebooks/slippi-marth-probe.pt
+```
+
+Use a new output path. The importer checks the exact model digest because the
+ONNX constants have positional names. The probe freezes three recurrent and
+feed-forward blocks, training a new SSF2 state embedding, input projection
+and 16-button head. The control freezes randomly initialized blocks with the
+same trainable initialization and batch order. Neither uses the Melee input
+encoder, controller decoder or 18-frame delay.
+
+Add `--unfreeze-last` to train the last LSTM and its feed-forward layers
+in both runs, keeping the first two blocks frozen. The checkpoint records
+the flag and the final random control metrics alongside the Slippi results.
+
+`--press-weight 5` weights only off-to-on gameplay bits fivefold during
+training (default 1). Holdout BCE and threshold metrics remain unweighted.
+For a matched comparison, pass the same `--press-budget K` to both runs:
+`holdout/ranked_hits` counts correct presses among the top K logits across
+the game for previously released buttons. This is an offline ranking metric,
+not a live threshold. Divide hits by K for precision or by actual presses
+for recall.
+
+The default archive indices are 94 through 100 (human Marth vs CPU Marth);
+override with `--indices TRAIN ... HOLDOUT`. The last replay is held out.
+Training uses independent 80-tick windows. Evaluation runs the whole held-out
+game with demonstrated previous inputs, predicting the next tick. These are
+offline imitation metrics, not match results. The saved probe is **not** a
+normal playback checkpoint: load its `weights` into `slippi_probe.policy()`.
+
+### Hayven v2 non-Peach pilot
+
+```sh
+.venv/bin/python tools/rl/scripts/hayven_train.py "$REPLAY_DIR" "$HOLDOUT" pilot.pt --epochs 3
+.venv/bin/python tools/rl/scripts/behavioral_clone.py play pilot.best.pt --fighter kirby --opponent peach --stage battlefield --temperature 1
+```
+
+Use a directory of 30 Hz two-player Hayven v2 recordings with empty CHKP
+and complete VERI blocks. Select a whole Peach matchup inside it with one
+uninterrupted human non-Peach demonstration for validation. Each eligible
+human side is a separate perspective. Peach can be an opponent but is never
+a target. Fighter identity is part of the policy context. For playback choose
+a trained fighter supported by the AIR roster (Sheik is not selectable there).
+
+The trainer uses the last VERI sample per tick before fighter updates,
+the same tick's INPT target, and the previous tick's mask. It omits
+transitions touching S_ATTACK or alternate C directions and resets memory
+at gaps. Only native settings and buttons are represented. Playback masks
+features absent or not equivalent in VERI, including net velocity. This
+is a transfer experiment, not a claim of equivalent engine physics.
+
 ### Marth mirror self-play (AIR)
+
+For a frozen Waiting Room baseline, pass the same checkpoint twice. To
+compare an RL candidate, replace only the first checkpoint. Use a new CSV
+path each time. No training occurs during evaluation.
+
+```sh
+.venv/bin/python tools/rl/scripts/evaluate_mirrors.py "$MODEL" "$MODEL" \
+    waitingroom.csv --stage waitingroom --pairs 10 --seed 100
+```
+
+Each pair swaps players and their sampling streams together, with fresh
+memory per game. Seeds govern policy sampling, not the entire AIR engine.
+Damage is dealt by the named seat. Draws and timeouts are separate.
+Use different seeds for a final held-out comparison.
 
 ```sh
 WANDB_MODE=offline .venv/bin/python tools/rl/scripts/self_play.py "$MODEL" \
-    marth-self-play.pt --games 10 --wandb-project ssf2-rl
+    marth-self-play.pt --stage waitingroom --games 10 --wandb-project ssf2-rl
 ```
 
 Use a fixed-settings supervised GRU or TransformerLike checkpoint and a new output path. One policy plays
-both sides on Battlefield with independent memory and sampling streams at
+both sides on the selected stage (training defaults to Battlefield) with independent memory and sampling streams at
 temperature 1. The recurrent backbone and embeddings stay frozen. Each one-stock game
 contributes both trajectories to one REINFORCE update of the controller head
 and its dependencies. Reward is net positive damage inflicted divided by 100
@@ -150,6 +221,36 @@ zero when driving it from a learned policy.
 
 ## Marth vs. Lloyd behavioral cloning baseline
 
+**Accelerated training.** `train --device auto` (the default) selects CUDA, then
+Apple MPS, then CPU. Compare epoch pairs/s after warm-up against `--device cpu
+--threads 4` (default: one thread). Small runs may be faster on CPU. The MLP
+sanity check stays on CPU. `--batch-size` defaults to 256 MLP frames or 32
+recurrent windows. The full dataset must fit on the chosen device.
+
+**Colab.** From the repo root, substitute your replay paths and add your usual
+`--extra-train`, architecture and feature flags:
+
+```sh
+.venv/bin/python tools/rl/scripts/behavioral_clone.py train TRAIN.ssfrec HOLDOUT.ssfrec ssf2.zip \
+    --cache-dir ~/.cache/ssf2-bc --colab-zip
+```
+
+This reuses cached captures, runs the local game for missing captures, then
+exports the trainer, Python package, selected replays, caches and model flags
+without training. Use `--capture-only` instead to populate just the cache
+(the checkpoint argument is ignored). Keep the archive private. Upload
+`ssf2.zip` to My Drive, open [the notebook](behavioral_clone.ipynb) in
+Google Colab, select a GPU runtime and run both code cells. Set epochs, batch
+size and AMP in the notebook. Download `model.best.pt` or `model.pt` from
+`My Drive/ssf2-checkpoints/run-01` for local playback.
+
+For recurrent training, `--amp` enables CUDA mixed precision (PyTorch 2.3+).
+`--eval-every N` spaces out best-checkpoint and W&B evaluations; the final
+epoch always runs validation. `--save-latest` writes a separate resumable
+snapshot each epoch. To continue, use `--resume model.latest.pt` with the
+same inputs, architecture, batch size and AMP setting, increasing `--gru-epochs`
+to the desired total. In Colab set `resume = True` and reuse the run name.
+
 With the `rl` extra installed and the research build available, pass two
 different Marth vs. Lloyd replays from the same stage. The first is for
 training; the whole second replay is held out. The script selects Marth's
@@ -165,6 +266,17 @@ tick and on at the next tick. A held input does not count as a new press.
 Pass `--mixed-opponents` to pool two-player Marth replays across opponents
 and stages. Keep a separate Marth vs. Lloyd replay for evaluation; live
 playback uses its stage and a Lloyd CPU.
+CPU opponents are supported, including Marth mirrors. Each replay must contain
+at least one active human Marth; a two-human Marth mirror supplies both player
+perspectives. Both perspectives stay in the same replay-level training split.
+`TRAIN.ssfrec` and `--extra-train` accept either `.ssfrec` files or directories
+(searched recursively for eligible two-player human-Marth replays, excluding
+duplicates, AFK streams, and `HOLDOUT.ssfrec`). Uncached replays are grouped by
+recorded game version (`1.3.1.2`, `1.4.0.1`, etc.) and captured with the
+matching staged payload; pass `--version VERSION` to restrict training versions
+or `--capture-workers N` (`1..4`) to capture uncached replays across parallel
+hidden AIR workers. Opponents recorded as `random` use the unknown opponent
+encoding rather than a guessed character.
 
 ```sh
 .venv/bin/python tools/rl/scripts/behavioral_clone.py train TRAIN.ssfrec HOLDOUT.ssfrec marth-lloyd.pt
@@ -173,10 +285,11 @@ playback uses its stage and a Lloyd CPU.
 
 Add `--cache-dir ~/.cache/ssf2-bc` to `train` to save validated replay
 examples and reuse them across runs. Keep passing the original replay
-paths: entries are keyed by file contents, and the holdout still cannot
-appear in training. Cache hits don't launch the game; misses are captured
-and saved. Add `--cache-only` to require all entries to exist and train
-entirely offline. The cache also reads the original pooled experiment's
+paths: entries are keyed by file contents (and player slot for two-human
+Marth mirrors), and the holdout still cannot appear in training. Cache hits
+don't launch the game; misses are captured and saved. Add `--cache-only` to
+require all entries to exist and train entirely offline. The cache also reads
+the original pooled experiment's
 `.npz` captures from the directory you pass.
 
 Use a fresh cache directory when switching game builds if you want to
@@ -247,8 +360,9 @@ Two more optional GRU flags can be combined with either of the above:
 
 ### Mirroring and ledge awareness
 
-- `--mirror` adds a separate reflected training sequence for each Battlefield,
-  Battlefield 2 or Waiting Room replay. It reflects both fighters about the
+- `--mirror` adds a separate reflected training sequence for each replay on
+  a stage in `MIRROR_STAGES`. New recurrent checkpoints record this list
+  in `mirror_stages` for comparisons. It reflects both fighters about the
   ledge midpoint, swaps horizontal inputs including C-stick in history and
   labels, and never augments the holdout. Other stages keep their originals.
 - `--geometry` adds signed distances from both ledges, height above the hang
@@ -293,6 +407,13 @@ Each button reads that vector and its own previous bit. Its demonstrated
 (training) or generated (playback) choice adds a learned vector before the
 next prediction. Updates start at zero. The game still receives one mask.
 Playback reads the head type from the checkpoint.
+
+`--lstm-head` is an alternative to `--residual-head` for either recurrent
+backbone. It implies autoregression. Each frame's projected features initialize
+both hidden and cell state of a 256-unit controller LSTM. Each button reads
+the hidden state and its previous-frame bit. A 32-value embedding of the
+button and its demonstrated or sampled outcome updates the LSTM before the
+next decision. Only the backbone carries memory between frames.
 
 Defaults are `--hidden-size 256 --layers 2`, including for older checkpoints.
 For a wider run add `--gru-epochs 8 --hidden-size 512 --layers 2` to training

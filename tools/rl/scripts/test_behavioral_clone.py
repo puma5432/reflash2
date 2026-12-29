@@ -3,11 +3,293 @@ import pytest
 
 torch = pytest.importorskip("torch")
 import behavioral_clone as bc
+import hayven_train as hayven
+
+
+def test_hayven_rollback_and_nonpeach_targets(tmp_path):
+    import json
+    import struct
+    import zlib
+    from ssf2_rl.game.controls import ATTACK, RIGHT, LEFT
+
+    path = tmp_path / "match.ssfrec"
+    players = [dict(character=c, human=True, exist=True) for c in ("peach", "sheik")]
+    header = json.dumps(dict(formatVersion=2, gameplayHz=30, frameCount=4, playerCount=4,
+                             matchSettings=dict(stage="battlefield"), playerSettings=players)).encode()
+    raw = struct.pack(">H", len(header)) + header + struct.pack(">4sII", b"INPT", 4, 4)
+    for mask in (0, RIGHT, ATTACK, LEFT):
+        raw += struct.pack(">4I", LEFT, mask, 0, 0)
+    raw += struct.pack(">4sI4sI", b"CHKP", 0, b"VERI", 5)
+    for tick, pos in ((1, 1), (2, 9), (2, 20), (3, 30), (4, 40)):
+        raw += struct.pack(">II17f", tick, 17, 2, *([0] * 8), pos, 0, 0, 0, 0, 3, 1, 4)
+    path.write_bytes(zlib.compress(raw))
+    players, stage, inputs, states = hayven.decode(path)
+    (slot, (x, y, prev, _)), = hayven.examples(players, stage, inputs, states)
+    assert slot == 1
+    assert x[1, 0].item() == pytest.approx(.05)
+    np.testing.assert_array_equal(y.numpy(), bc.encode_inputs(np.array([RIGHT, ATTACK, LEFT])))
+    np.testing.assert_array_equal(prev, bc.encode_inputs(np.array([0, RIGHT, ATTACK])))
+    players[0]["character"] = "lloyd"
+    assert [slot for slot, _ in hayven.examples(players, stage, inputs, states)] == [0, 1]
+    players[1]["character"] = "peach"
+    assert [slot for slot, _ in hayven.examples(players, stage, inputs, states)] == [0]
+    path.write_bytes(zlib.compress(raw[:-1]))
+    with pytest.raises(ValueError, match="length"):
+        hayven.decode(path)
+
+
+def test_resume_matches_uninterrupted_training(tmp_path):
+    x = torch.randn(165, bc.OBS_DIM)
+    y = torch.zeros(165, len(bc.BITS))
+    pair = x, y, y.bool().numpy(), "battlefield"
+
+    def run(name, epochs, **kwargs):
+        torch.manual_seed(9)
+        output = tmp_path / name
+        bc.train_gru([pair], pair, ["a"], "b", output, epochs, hidden_size=8,
+                     batch_size=1, eval_every=2, save_best=True, **kwargs)
+        return torch.load(output, weights_only=True)["weights"]
+
+    expected = run("full.pt", 3)
+    run("split.pt", 1, save_latest=True)
+    actual = run("split.pt", 3, resume=tmp_path / "split.latest.pt")
+    assert all(torch.equal(actual[key], value) for key, value in expected.items())
+    with pytest.raises(ValueError, match="matching"):
+        run("wrong.pt", 4, resume=tmp_path / "split.latest.pt", stateful=True)
+
+
+def test_colab_export(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from zipfile import ZipFile
+
+    paths = [tmp_path / name for name in ("train.ssfrec", "test.ssfrec")]
+    for path in paths:
+        path.write_bytes(path.name.encode())
+    replay = SimpleNamespace(match_settings=SimpleNamespace(stage="battlefield"))
+    monkeypatch.setattr(bc.SSFRec, "from_path", lambda path: replay)
+    monkeypatch.setattr(bc, "marth_match", lambda *_: [(0, "lloyd")])
+    monkeypatch.setattr(bc, "SSF2Env", lambda **kwargs: SimpleNamespace(close=lambda: None))
+    y = torch.zeros(4, len(bc.BITS))
+    pair = torch.zeros(4, bc.OBS_DIM), y, y.bool().numpy(), "battlefield"
+    monkeypatch.setattr(bc, "collect", lambda *args, **kwargs: pair)
+    output = tmp_path / "ssf2.zip"
+    bc.train(paths[:1], paths[1], output, cache_dir=tmp_path / "cache", colab_zip=True, stateful=True)
+    with ZipFile(output) as archive:
+        config = json.loads(archive.read("training.json"))
+        assert "--stateful" in config["flags"]
+        assert [archive.read(p) for p in config["replays"]] == [p.read_bytes() for p in reversed(paths)]
+        assert "ssf2_rl/__init__.py" in archive.namelist()
+        assert "behavioral_clone.py" in archive.namelist()
+        assert len([p for p in archive.namelist() if p.endswith(".npz")]) == 2
+
+
+def test_cpu_marth_selection(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    path = tmp_path / "mirror.ssfrec"
+    human = SimpleNamespace(exist=True, human=True, character="marth")
+    cpu = SimpleNamespace(exist=True, human=False, character="marth")
+    empty = SimpleNamespace(exist=True, human=False, character=None)
+    replay = MagicMock(spec=bc.SSFRec)
+    replay.player_settings = [cpu, empty, human]
+    assert bc.marth_match(replay, path) == [(2, "marth")]
+    replay.player_settings = [human, cpu]
+    assert bc.marth_match(replay, path) == [(0, "marth")]
+    replay.player_settings = [human, human]
+    assert bc.marth_match(replay, path) == [(0, "marth"), (1, "marth")]
+    for players in ([cpu, cpu], [human, cpu, cpu]):
+        replay.player_settings = players
+        with pytest.raises(ValueError, match="at least one human Marth"):
+            bc.marth_match(replay, path)
+
+
+def test_mirror_capture_uses_each_players_controls(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    players = [SimpleNamespace(exist=True, human=True, character="marth") for _ in range(2)]
+    streams = [[0, 1, 1, 0, 0, 1], [0, 2, 2, 0, 0, 2]]
+    replay = SimpleNamespace(player_settings=players, optimized=False, frame_count=6,
+                             controls_for_player=lambda slot: streams[slot],
+                             match_settings=SimpleNamespace(stage="battlefield"))
+    monkeypatch.setattr(bc.SSFRec, "from_path", lambda _: replay)
+    frames = [{"frame": i, "chars": [{}, {}]} for i in range(1, 7)]
+
+    class Episode:
+        def __init__(self):
+            self.frames = frames
+
+        def __len__(self):
+            return len(self.frames)
+
+        def to_bc_dataset(self, player_id):
+            return (np.full((6, bc.OBS_DIM), player_id, dtype=np.float32),
+                    np.array(streams[player_id - 1]))
+
+    env = MagicMock(spec=bc.SSF2Env)
+    env.replay_ssfrec.return_value = Episode()
+    for slot in (0, 1):
+        x, y, previous, _ = bc.collect(env, tmp_path / "mirror.ssfrec", slot=slot)
+        assert x[:, 0].tolist() == [slot + 1] * 5
+        expected = bc.encode_inputs(np.array(streams[slot]))
+        np.testing.assert_array_equal(y.numpy(), expected[1:])
+        np.testing.assert_array_equal(previous, expected[:-1])
+
+
+def test_mirror_cache_export_and_training_split(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from zipfile import ZipFile
+
+    mirror, holdout = (tmp_path / name for name in ("mirror.ssfrec", "holdout.ssfrec"))
+    mirror.write_bytes(b"mirror")
+    holdout.write_bytes(b"holdout")
+    human = SimpleNamespace(exist=True, human=True, character="marth")
+    lloyd = SimpleNamespace(exist=True, human=True, character="lloyd")
+    def replay(players):
+        return SimpleNamespace(player_settings=players, frame_count=5,
+                               match_settings=SimpleNamespace(stage="battlefield"))
+    monkeypatch.setattr(bc.SSFRec, "from_path",
+                        lambda path: replay([human, human] if path == mirror else [human, lloyd]))
+    monkeypatch.setattr(bc, "SSF2Env", lambda **kwargs: SimpleNamespace(close=lambda: None))
+    calls = []
+
+    def collect(env, path, *, slot, **kwargs):
+        calls.append((path, slot))
+        y = torch.zeros(4, len(bc.BITS))
+        return torch.full((4, bc.OBS_DIM), float(slot + 1)), y, y.bool().numpy(), "battlefield"
+
+    monkeypatch.setattr(bc, "collect", collect)
+    archive_path = tmp_path / "export.zip"
+    cache = tmp_path / "cache"
+    bc.train([mirror], holdout, archive_path, mixed_opponents=True, cache_dir=cache, colab_zip=True)
+    assert calls == [(mirror, 0), (mirror, 1), (holdout, 0)]
+    with ZipFile(archive_path) as archive:
+        config = json.loads(archive.read("training.json"))
+        assert len(config["replays"]) == 2
+        assert len([name for name in archive.namelist() if name.endswith(".npz")]) == 3
+
+    def train_gru(training, validation, names, holdout_name, checkpoint, epochs, **kwargs):
+        assert [x[0, 0].item() for x, *_ in training] == [1, 2]
+        assert validation[0][0, 0].item() == 1
+        assert names == [mirror.name] and holdout_name == holdout.name
+        assert kwargs["opponents"] == ["marth", "marth"]
+
+    monkeypatch.setattr(bc, "train_gru", train_gru)
+    monkeypatch.setattr(bc, "SSF2Env", lambda **kwargs: pytest.fail("cache-only launched game"))
+    bc.train([mirror], holdout, tmp_path / "model.pt", mixed_opponents=True, cache_dir=cache,
+             cache_only=True, gru_epochs=1, match_context=True)
+    with pytest.raises(ValueError, match="duplicate training replay"):
+        bc.train([holdout], holdout, tmp_path / "duplicate.pt", mixed_opponents=True)
+
+
+def test_multiversion_directory_discovery_and_version_switching(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from ssf2_rl.game.launcher import descriptor_version
+
+    xml = tmp_path / "application.xml"
+    xml.write_text("<application><versionNumber>001.310.002</versionNumber></application>")
+    assert descriptor_version(xml) == "1.3.1.2"
+    xml.write_text("<application><versionNumber>001.400.001</versionNumber></application>")
+    assert descriptor_version(xml) == "1.4.0.1"
+
+    dir_old = tmp_path / "replays_1312"
+    dir_new = tmp_path / "replays_1401"
+    dir_old.mkdir()
+    dir_new.mkdir()
+    holdout = dir_new / "00_holdout.ssfrec"
+    r_old = dir_old / "01_old_fd.ssfrec"
+    r_afk = dir_old / "02_afk.ssfrec"
+    r_unavail = dir_old / "03_1400.ssfrec"
+    r_new = dir_new / "04_new_bf.ssfrec"
+    for p in (holdout, r_old, r_afk, r_unavail, r_new):
+        p.write_bytes(p.name.encode())
+
+    human = SimpleNamespace(exist=True, human=True, character="marth")
+    lloyd = SimpleNamespace(exist=True, human=True, character="lloyd")
+    fox = SimpleNamespace(exist=True, human=True, character="fox")
+
+    def fake_replay(path):
+        streams = {
+            r_afk: [0, 6],
+        }
+        stream = streams.get(path, [0, 2, int(bc.GAME_BITS[0]), 2, 0, 2])
+        ver = "1.4.0.0" if path == r_unavail else ("1.3.1.2" if path.parent == dir_old else "1.4.0.1")
+        stage = "finaldestination" if path == r_old else "battlefield"
+        opp = lloyd if path == holdout else fox
+        return SimpleNamespace(
+            version=ver,
+            player_settings=[human, opp],
+            optimized=True,
+            frame_count=6,
+            controls_for_player=lambda slot, s=stream: s,
+            match_settings=SimpleNamespace(stage=stage),
+        )
+
+    monkeypatch.setattr(bc.SSFRec, "from_path", fake_replay)
+    monkeypatch.setattr(bc, "has_payload", lambda ver: ver in {"1.3.1.2", "1.4.0.1"})
+    launched_versions = []
+
+    def fake_env(**kwargs):
+        launched_versions.append(kwargs.get("game_version"))
+        return SimpleNamespace(version=kwargs.get("game_version"), close=lambda: None)
+
+    monkeypatch.setattr(bc, "SSF2Env", fake_env)
+    monkeypatch.setattr(bc, "stop_game", lambda: None)
+    captured_versions = []
+
+    def fake_collect(env, path, *, slot, **kwargs):
+        captured_versions.append((env.version, path.name, slot))
+        stage = "finaldestination" if path == r_old else "battlefield"
+        y = torch.zeros(5, len(bc.BITS))
+        val = 1.0 if path == r_old else (2.0 if path == r_new else 3.0)
+        return torch.full((5, len(bc.STATE_FEATURES)), val), y, y.bool().numpy(), stage
+
+    monkeypatch.setattr(bc, "collect", fake_collect)
+    seen_training = {}
+
+    def fake_train_gru(training, validation, names, holdout_name, checkpoint, epochs, **kwargs):
+        seen_training["vals"] = [x[0, 0].item() for x, *_ in training]
+        seen_training["val_holdout"] = validation[0][0, 0].item()
+        seen_training["names"] = names
+
+    monkeypatch.setattr(bc, "train_gru", fake_train_gru)
+    cache = tmp_path / "cache"
+    bc.train([dir_old, dir_new], holdout, tmp_path / "mixed.pt",
+             mixed_opponents=True, cache_dir=cache, gru_epochs=1,
+             embed_states=True, geometry=True, mirror=True, fixed_settings=True)
+    # Uncached captures group 1.3.1.2 together then 1.4.0.1 (r_new + holdout), launching once per version.
+    assert launched_versions == ["1.3.1.2", "1.4.0.1"]
+    assert captured_versions == [
+        ("1.3.1.2", r_old.name, 0),
+        ("1.4.0.1", r_new.name, 0),
+        ("1.4.0.1", holdout.name, 0),
+    ]
+    assert seen_training["vals"] == [1.0, 2.0]
+    assert seen_training["val_holdout"] == 3.0
+    assert seen_training["names"] == [r_old.name, r_new.name]
+
+    # Version filter selects only 1.3.1.2 from cache without launching any game.
+    monkeypatch.setattr(bc, "SSF2Env", lambda **kwargs: pytest.fail("should use cache"))
+    bc.train([dir_old, dir_new], holdout, tmp_path / "old_only.pt",
+             mixed_opponents=True, cache_dir=cache, cache_only=True, gru_epochs=1,
+             embed_states=True, geometry=True, mirror=True, fixed_settings=True,
+             versions=("1.3.1.2",))
+    assert seen_training["names"] == [r_old.name]
+
+
+def test_random_cpu_uses_unknown_context():
+    vocab = bc.match_vocab([("battlefield", "random"), ("battlefield", "marth")])
+    assert vocab["opponents"] == ["marth"]
+    assert bc.match_features(vocab, "battlefield", "random").tolist() == [1., 0.]
 
 
 @pytest.mark.parametrize("fixed", [False, True])
-def test_residual_head(fixed):
-    model = bc.GRUPolicy(True, hidden_size=16, fixed_settings=fixed, residual_head=True,
+@pytest.mark.parametrize("lstm", [False, True])
+def test_conditioned_head(fixed, lstm):
+    model = bc.GRUPolicy(True, hidden_size=16, fixed_settings=fixed, residual_head=not lstm,
+                         lstm_head=lstm,
                          motion_size=4, geometry=True, context_dim=3)
     head = model.dependencies
     previous = torch.randint(2, (2, 4, len(bc.BITS))).float()
@@ -15,8 +297,9 @@ def test_residual_head(fixed):
     base, _ = model(x)
     expected = previous[..., bc.GAMEPLAY_COLUMNS] if fixed else previous
     torch.testing.assert_close(base[..., head.width:], expected)
-    with torch.no_grad():
-        head.updates.normal_()
+    if not lstm:
+        with torch.no_grad():
+            head.updates.normal_()
     targets = torch.zeros_like(expected)
     logits = head(base, targets)
     changed = targets.clone()
@@ -27,7 +310,8 @@ def test_residual_head(fixed):
     generated = model.generate(base)
     assert torch.equal(generated, (head(base, generated) >= 0).float())
     logits.sum().backward()
-    assert head.updates.grad.abs().sum() > 0
+    updates = head.cell.weight_hh if lstm else head.updates
+    assert updates.grad.abs().sum() > 0
     assert model.head.weight.grad.abs().sum() > 0
 
 
@@ -75,15 +359,22 @@ def test_tx_like_streaming_and_lane_selection():
         assert block.ff[-1].weight.grad.abs().sum() > 0
 
 
-def test_tx_like_checkpoint(tmp_path):
+@pytest.mark.parametrize("lstm", [False, True])
+def test_tx_like_checkpoint(tmp_path, lstm):
     path = tmp_path / "tx.pt"
     y = torch.zeros(83, len(bc.BITS))
     pair = torch.randn(83, bc.OBS_DIM), y, y.bool().numpy(), "battlefield"
     bc.train_gru([pair], pair, ["a"], "b", path, 1, tx_like=True, stateful=True,
-                 fixed_settings=True, hidden_size=16, layers=3, autoregressive=True)
+                 fixed_settings=True, hidden_size=16, layers=3, autoregressive=not lstm,
+                 lstm_head=lstm)
     assert torch.load(path, weights_only=True)["architecture"] == "tx_like"
     act, _ = bc.load_policy(path)
     assert isinstance(act(pair[0][0].numpy()), int)
+
+
+def test_conflicting_heads():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        bc.GRUPolicy(lstm_head=True, residual_head=True)
 
 
 def test_best_checkpoint_preserves_earlier_epoch_without_tracking(tmp_path, monkeypatch):
@@ -167,7 +458,7 @@ def test_mirror_offset_stage_and_directional_labels():
     torch.testing.assert_close(restored[1], y)
     np.testing.assert_array_equal(restored[2], prev)
     with pytest.raises(ValueError, match="Mirroring"):
-        bc.mirror_replay((x, y, prev, "smashville"))
+        bc.mirror_replay((x, y, prev, "towerofsalvation"))
 
 
 def test_geometry_train_and_reload(tmp_path):

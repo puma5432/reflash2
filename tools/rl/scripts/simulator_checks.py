@@ -39,7 +39,7 @@ def replay_check(path: Path, batches: list[int]) -> None:
     if len(replay.characters) != 2:
         raise ValueError("Expected a two-player replay")
     reference = None
-    with closing(SSF2Env(step_timeout=20)) as env:
+    with closing(SSF2Env(step_timeout=20, game_version=replay.version, visible=False)) as env:
         for batch in batches:
             start = perf_counter()
             frames = env.replay_ssfrec(str(path), speed="fast", timeout=120,

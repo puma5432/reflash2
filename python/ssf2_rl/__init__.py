@@ -35,8 +35,11 @@ from .game.controls import (
 )
 from .game.launcher import (
     LaunchError,
+    descriptor_version,
     ensure_game_running,
     game_log_path,
+    has_payload,
+    launch_worker,
     port_open,
     stop_game,
 )
@@ -102,8 +105,11 @@ __all__ = [
     "C_DOWN",
     "C_UP",
     "LaunchError",
+    "descriptor_version",
     "ensure_game_running",
     "game_log_path",
+    "has_payload",
+    "launch_worker",
     "port_open",
     "stop_game",
     "CHARACTERS",

@@ -24,6 +24,8 @@ package com.mcleodgaming.ssf2.modapi
    import flash.filesystem.File;
    import flash.filesystem.FileMode;
    import flash.filesystem.FileStream;
+   import flash.media.SoundMixer;
+   import flash.media.SoundTransform;
    import flash.net.ServerSocket;
    import flash.net.Socket;
    import flash.text.TextField;
@@ -155,6 +157,7 @@ package com.mcleodgaming.ssf2.modapi
 
       public static function init(param1:StageData) : void
       {
+         SoundMixer.soundTransform = new SoundTransform(0);
          trace("[ENGINE ModAPI] init() called with api=" + param1);
          _api = param1;
          _isInitialized = true;
@@ -675,6 +678,7 @@ package com.mcleodgaming.ssf2.modapi
       /** Start the loopback bridge before a StageData instance exists. */
       public static function rlBootstrapBridge() : void
       {
+         SoundMixer.soundTransform = new SoundTransform(0);
          if(_rlServer != null)
          {
             return;
@@ -840,7 +844,7 @@ package com.mcleodgaming.ssf2.modapi
          {
             Main.Root.stage.addEventListener(Event.ENTER_FRAME,rlPollSocket);
          }
-         rlSend({"type":"hello","api":getAPIVersion(),"port":_rlPort,"framerate":Main.FRAMERATE,"stateTransports":["json","binary-v3"]});
+         rlSend({"type":"hello","api":getAPIVersion(),"gameVersion":Version.getVersion(),"port":_rlPort,"framerate":Main.FRAMERATE,"stateTransports":["json","binary-v3"]});
       }
 
       /** Read pending socket data on every render frame (even when paused). */
@@ -2263,6 +2267,7 @@ package com.mcleodgaming.ssf2.modapi
             _loc3_.LevelData.randSeed = _loc1_.MatchSettings.randSeed;
             Utils.setRandSeed(_loc3_.LevelData.randSeed);
             Utils.shuffleRandom();
+            Main.prepRandomCharacters(_loc3_.PlayerSettings.length);
             // Queue resources
             ResourceManager.queueResources([_loc3_.LevelData.stage]);
             var _loc4_:int = 0;

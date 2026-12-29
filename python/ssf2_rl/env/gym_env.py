@@ -42,9 +42,12 @@ class SSF2Env(gym.Env):
                  stage: Union[str, Stage] = "finaldestination",
                  lives: int = 99,
                  render_controls: int = 0,
-                 coalesce_inputs: bool = False) -> None:
+                 coalesce_inputs: bool = False,
+                 game_version: Optional[str] = None,
+                 visible: Optional[bool] = None) -> None:
 
         self._host, self._port, self.auto_launch = host, port, auto_launch;
+        self.game_version, self.visible = game_version, visible
         self.lockstep = bool(lockstep)
         if lockstep_mode not in {"render", "synchronous"}:
             raise ValueError("lockstep_mode must be 'render' or 'synchronous'")
@@ -77,12 +80,22 @@ class SSF2Env(gym.Env):
     def _connect(self) -> SSF2Bridge:
         if self._bridge is None:
             if self.auto_launch:
-                ensure_game_running(self._host, self._port)
+                launch_kwargs = {}
+                if self.game_version is not None:
+                    launch_kwargs["game_version"] = self.game_version
+                if self.visible is not None:
+                    launch_kwargs["visible"] = self.visible
+                ensure_game_running(self._host, self._port, **launch_kwargs)
             self._bridge = SSF2Bridge(self._host,
                                       self._port,
                                       timeout=15.,
                                       state_transport=self.state_transport);
-            self._bridge.connect()
+            hello = self._bridge.connect()
+            actual_version = hello.get("gameVersion")
+            if self.game_version is not None and actual_version is not None and actual_version != self.game_version:
+                self._bridge.close()
+                self._bridge = None
+                raise BridgeError(f"bridge on {self._host}:{self._port} is running SSF2 {actual_version}, expected {self.game_version}")
         return self._bridge
 
     def reset(self, *,
