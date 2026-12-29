@@ -2,6 +2,32 @@ import pytest
 
 torch = pytest.importorskip("torch")
 import self_play as sp
+import evaluate_mirrors as mirrors
+
+
+def test_mirror_pairs_swap_seeds_and_players(tmp_path, monkeypatch):
+    import csv
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(torch, "load", lambda path, **kw: path.name)
+    monkeypatch.setattr(sp.bc, "restore_model", lambda *args: (MagicMock(), None, args[1]))
+    monkeypatch.setattr(sp.bc, "make_player",
+                        lambda name, model, ctx, stage, temp, seed: ((name, seed), stage, None))
+    monkeypatch.setattr(sp.bc, "PolicyBot", lambda char, act, **kw: act)
+    games = []
+
+    def match(players, stage, limit):
+        games.append((players[1], players[2], stage))
+        return dict(result="p1", ticks=1)
+
+    monkeypatch.setattr(mirrors, "match", match)
+    out = tmp_path / "scores.csv"
+    mirrors.evaluate(tmp_path / "a", tmp_path / "b", out, "waitingroom", 2, 100, 10)
+    assert games[0] == (("a", 100), ("b", 101), "waitingroom")
+    assert games[1] == (("b", 101), ("a", 100), "waitingroom")
+    assert games[2][0] == ("a", 102)
+    with out.open() as stream:
+        assert [r["candidate_slot"] for r in csv.DictReader(stream)] == ["1", "2", "1", "2"]
 
 
 def test_zero_sum_and_damage_reset():
@@ -12,11 +38,11 @@ def test_zero_sum_and_damage_reset():
 
 
 @pytest.mark.parametrize("tx_like", [False, True])
-@pytest.mark.parametrize("residual", [False, True])
-def test_shared_update(residual, tx_like):
+@pytest.mark.parametrize("residual,lstm", [(False, False), (True, False), (False, True)])
+def test_shared_update(residual, lstm, tx_like):
     bc = sp.bc
     model = bc.GRUPolicy(hidden_size=16, fixed_settings=True, autoregressive=True,
-                         residual_head=residual, tx_like=tx_like)
+                         residual_head=residual, lstm_head=lstm, tx_like=tx_like)
     model.requires_grad_(False)
     model.head.requires_grad_(True)
     model.dependencies.requires_grad_(True)

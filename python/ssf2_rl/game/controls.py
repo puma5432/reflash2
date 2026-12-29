@@ -34,7 +34,7 @@ C_DOWN = 1 << 17
 
 ALL_BITS = (1 << 22) - 1
 
-BITS = { #TODO: I don't want the action space to be this; remove this
+BITS = {
     "TAP_JUMP": TAP_JUMP, "SHIELD": SHIELD, "TAUNT": TAUNT, "START": START,
     "GRAB": GRAB, "SPECIAL": SPECIAL, "ATTACK": ATTACK, "JUMP": JUMP,
     "RIGHT": RIGHT, "LEFT": LEFT, "DOWN": DOWN, "UP": UP,
