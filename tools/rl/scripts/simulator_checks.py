@@ -55,7 +55,7 @@ def replay_check(path: Path, batches: list[int]) -> None:
 
 
 def benchmark(checkpoint: Path, ticks: int, transport: str) -> None:
-    from behavioral_clone import _load_player
+    from ssf2_rl.bc import _load_player
 
     predict, stage, builder = _load_player(checkpoint, 1., 0, stage="battlefield", opponent="lloyd")
     inference = []

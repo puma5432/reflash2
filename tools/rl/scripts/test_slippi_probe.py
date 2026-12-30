@@ -58,3 +58,51 @@ def test_transferred_core_matches_onnx():
         actual.extend(state.unbind())
     for value, target in zip([x[:, 0], *actual], expected, strict=True):
         torch.testing.assert_close(value, torch.from_numpy(target), atol=1e-4, rtol=1e-4)
+
+
+def test_captures_supports_single_human_marth_mirror_and_rejects_non_mirror(tmp_path):
+    import json
+    import struct
+    import zlib
+    from zipfile import ZipFile
+    from ssf2_rl import bc
+
+    archive = tmp_path / "probe.zip"
+
+    def encode_ssfrec(opp_char: str) -> bytes:
+        payload = json.dumps(
+            dict(
+                version="1.4.0.1",
+                compatibleVersions=[],
+                optimized=True,
+                frameCount=4,
+                gameMode=1,
+                matchSettings=dict(stage="waitingroom"),
+                itemSettings=dict(items={}, frequency=0),
+                playerSettings=[
+                    dict(character="marth", human=True, exist=True),
+                    dict(character=opp_char, human=False, exist=True),
+                ],
+                controlsData=[[0, 4], [0, 4]],
+            )
+        ).encode("utf-8")
+        return zlib.compress(struct.pack(">H", len(payload)) + payload)
+
+    mirror_bytes = encode_ssfrec("marth")
+    other_bytes = encode_ssfrec("lloyd")
+    from hashlib import sha256
+
+    d_mirror = sha256(mirror_bytes).hexdigest()
+    x = torch.zeros(3, len(bc.STATE_FEATURES))
+    y = torch.zeros(3, len(bc.BITS))
+    npz_path = tmp_path / "cap.npz"
+    bc.save_capture(npz_path, (x, y, y.bool().numpy(), "waitingroom"))
+    with ZipFile(archive, "w") as z:
+        z.writestr("replays/0/mirror.ssfrec", mirror_bytes)
+        z.writestr(f"cache/v1-states-unclipped/{d_mirror}.npz", npz_path.read_bytes())
+        z.writestr("replays/1/lloyd.ssfrec", other_bytes)
+
+    (loaded,) = probe.captures(archive, [0])
+    assert loaded[0].shape == (3, len(bc.STATE_FEATURES) + 8)
+    with pytest.raises(ValueError, match="not a Marth mirror"):
+        probe.captures(archive, [1])

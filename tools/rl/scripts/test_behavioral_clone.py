@@ -572,8 +572,8 @@ def test_both_state_embeddings_learn_and_reload(tmp_path):
     obs[-2:] = [0, 58]
     inputs = torch.cat((bc.features(obs), torch.zeros(len(bc.BITS))))
     logits, _ = model(inputs[None, None])
-    assert model.gru.input_size == 38 + 32 + 19
-    assert logits.shape == (1, 1, 19)
+    assert model.gru.input_size == 38 + 32 + 18
+    assert logits.shape == (1, 1, 18)
     logits.sum().backward()
     grad = model.state_embedding.weight.grad
     assert grad.shape == (59, 16)
@@ -621,7 +621,7 @@ def test_gru_playback_matches_stepwise_feedback(tmp_path, temperature):
         assert predict(obs) == int(bc.BITS[previous.bool().numpy()].sum())
 
 
-@pytest.mark.parametrize("bits", [bc.LEGACY_BITS, bc.BITS.tolist()])
+@pytest.mark.parametrize("bits", [bc.LEGACY_BITS, bc.LEGACY_19_BITS.tolist(), bc.BITS.tolist()])
 def test_existing_mlp_checkpoint(tmp_path, bits):
     model = bc.make_model(len(bits))
     path = tmp_path / "legacy.pt"
@@ -630,3 +630,166 @@ def test_existing_mlp_checkpoint(tmp_path, bits):
     predict, _ = bc.load_policy(path)
     obs = np.zeros(bc.OBS_DIM, dtype=np.float32)
     assert predict(obs) == sum(bit for bit, score in zip(bits, model(bc.features(obs))) if score >= 0)
+
+
+def test_shield2_merge_unclipped_rel_and_legacy_19bit_recurrent_compat(tmp_path):
+    from types import SimpleNamespace
+    from ssf2_rl.game.controls import JUMP, JUMP2, JUMP3, SHIELD, SHIELD2
+
+    encoded = bc.encode_inputs(np.array([SHIELD2, JUMP2 | JUMP3]))
+    shield_col = int(np.flatnonzero(bc.BITS == SHIELD)[0])
+    jump_col = int(np.flatnonzero(bc.BITS == JUMP)[0])
+    assert SHIELD2 not in set(bc.BITS.tolist())
+    assert encoded.shape == (2, 18)
+    assert encoded[0, shield_col] and encoded[1, jump_col]
+
+    # Legacy 19-column v1-states-unclipped cache folds SHIELD2 -> SHIELD and unclips rel_dx/dist.
+    cache_dir = tmp_path / "v1-states-unclipped"
+    cache_dir.mkdir()
+    cache_file = cache_dir / "legacy.npz"
+    x = np.zeros((3, len(bc.STATE_FEATURES)), dtype=np.float32)
+    x[:, bc.FEATURE_NAMES.index("me_x")] = 150.0 / 400.0
+    x[:, bc.FEATURE_NAMES.index("opp_x")] = 650.0 / 400.0
+    x[:, bc.FEATURE_NAMES.index("rel_dx")] = 1.0  # Previously clipped at 400px.
+    x[:, bc.FEATURE_NAMES.index("rel_dist")] = 1.0
+    y19 = np.zeros((3, len(bc.LEGACY_19_BITS)), dtype=np.float32)
+    y19[1, -1] = 1.0  # SHIELD2 column in 19-bit layout.
+    prev19 = np.zeros((3, len(bc.LEGACY_19_BITS)), dtype=bool)
+    prev19[2, -1] = True
+    np.savez(cache_file, x=x, y=y19, previous=prev19, stage="waitingroom")
+
+    replay = SimpleNamespace(frame_count=4, match_settings=SimpleNamespace(stage="waitingroom"))
+    lx, ly, lprev, stage = bc.load_capture(cache_file, replay, embed_states=True)
+    assert stage == "waitingroom"
+    assert ly.shape == (3, 18) and lprev.shape == (3, 18)
+    assert ly[1, shield_col].item() == 1.0 and lprev[2, shield_col]
+    assert lx[0, bc.FEATURE_NAMES.index("rel_dx")].item() == pytest.approx(1.25)
+    assert lx[0, bc.FEATURE_NAMES.index("rel_dist")].item() == pytest.approx(1.25)
+
+    # Also verify live unclip_positions recomputes rel_dx, rel_dy, rel_dist.
+    obs = np.zeros(bc.OBS_DIM, dtype=np.float32)
+    bc.unclip_positions(obs, {"chars": [{"id": 1, "x": 150.0, "y": 0.0},
+                                        {"id": 2, "x": 650.0, "y": -500.0}]}, 1)
+    assert obs[bc.FEATURE_NAMES.index("rel_dx")] == pytest.approx(1.25)
+    assert obs[bc.FEATURE_NAMES.index("rel_dy")] == pytest.approx(-1.25)
+    assert obs[bc.FEATURE_NAMES.index("rel_dist")] == pytest.approx(np.hypot(1.25, -1.25))
+
+    # Legacy 16-gameplay-bit / 19-input-bit tx_like checkpoint still loads and steps.
+    legacy_model = bc.GRUPolicy(
+        True,
+        autoregressive=True,
+        fixed_settings=True,
+        hidden_size=16,
+        layers=2,
+        geometry=True,
+        tx_like=True,
+        lstm_head=True,
+        input_bits=bc.LEGACY_19_BITS,
+    )
+    legacy_cp = tmp_path / "legacy_tx.pt"
+    torch.save(
+        dict(
+            architecture="tx_like",
+            autoregressive=True,
+            lstm_head=True,
+            hidden_size=16,
+            layers=2,
+            geometry=True,
+            settings_mask=0,
+            features=bc.STATE_FEATURES,
+            bits=bc.LEGACY_GAME_BITS.tolist(),
+            stage="waitingroom",
+            weights=legacy_model.state_dict(),
+        ),
+        legacy_cp,
+    )
+    act, loaded_stage = bc.load_policy(legacy_cp, temperature=1.0, seed=0)
+    assert loaded_stage == "waitingroom"
+    assert isinstance(act(np.zeros(len(bc.STATE_FEATURES), dtype=np.float32)), int)
+
+
+def test_peach_and_multifighter_training_isolate_cache_keys(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    shared = tmp_path / "peach_vs_marth.ssfrec"
+    holdout = tmp_path / "peach_holdout.ssfrec"
+    shared.write_bytes(b"shared_match")
+    holdout.write_bytes(b"peach_holdout")
+    digest = sha256(b"shared_match").hexdigest()
+
+    peach = SimpleNamespace(exist=True, human=True, character="peach")
+    marth = SimpleNamespace(exist=True, human=True, character="marth")
+    ryu = SimpleNamespace(exist=True, human=True, character="ryu")
+
+    def fake_replay(path):
+        players = [peach, marth] if path == shared else [peach, ryu]
+        return SimpleNamespace(
+            version="1.4.0.1",
+            player_settings=players,
+            optimized=True,
+            frame_count=5,
+            controls_for_player=lambda slot: [0, 2, int(bc.GAME_BITS[0]), 3],
+            match_settings=SimpleNamespace(stage="battlefield"),
+        )
+
+    monkeypatch.setattr(bc.SSFRec, "from_path", fake_replay)
+    monkeypatch.setattr(bc, "SSF2Env", lambda **kwargs: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(bc, "stop_game", lambda: None)
+
+    cache = tmp_path / "cache"
+    # Pre-seed a single-Marth capture at {digest}.npz with marker value 99.0 to ensure Peach never collides with it.
+    y = torch.zeros(4, len(bc.BITS))
+    bc.save_capture(
+        cache / "v1" / f"{digest}.npz",
+        (torch.full((4, bc.OBS_DIM), 99.0), y, y.bool().numpy(), "battlefield"),
+    )
+
+    captured_slots = []
+
+    def fake_collect(env, path, *, slot, **kwargs):
+        captured_slots.append((path.name, slot))
+        val = float(slot + 1)
+        return torch.full((4, bc.OBS_DIM), val), y.clone(), y.bool().numpy(), "battlefield"
+
+    monkeypatch.setattr(bc, "collect", fake_collect)
+    peach_cp = tmp_path / "peach.pt"
+    bc.train(
+        [shared],
+        holdout,
+        peach_cp,
+        mixed_opponents=True,
+        cache_dir=cache,
+        gru_epochs=1,
+        hidden_size=16,
+        fighters=("peach",),
+    )
+    # Peach captured slot 0 into {digest}-p1.npz rather than reading Marth's {digest}.npz!
+    assert (shared.name, 0) in captured_slots
+    assert (cache / "v1" / f"{digest}-p1.npz").is_file()
+    saved = torch.load(peach_cp, weights_only=True)
+    assert saved["fighters"] == ["peach"]
+    act, _ = bc.load_policy(peach_cp)
+    assert isinstance(act(np.zeros(bc.OBS_DIM, dtype=np.float32)), int)
+    with pytest.raises(ValueError, match="not trained to play marth"):
+        bc.load_policy(peach_cp, fighter="marth")
+
+    # Joint multi-fighter training (--fighter peach --fighter marth --match-context) uses both cached perspectives.
+    joint_cp = tmp_path / "joint.pt"
+    bc.train(
+        [shared],
+        holdout,
+        joint_cp,
+        mixed_opponents=True,
+        cache_dir=cache,
+        cache_only=True,
+        gru_epochs=1,
+        hidden_size=16,
+        match_context=True,
+        fighters=("peach", "marth"),
+    )
+    joint_saved = torch.load(joint_cp, weights_only=True)
+    assert joint_saved["fighters"] == ["marth", "peach"]
+    for fighter_name in ("peach", "marth"):
+        fn, _ = bc.load_policy(joint_cp, fighter=fighter_name)
+        assert isinstance(fn(np.zeros(bc.OBS_DIM, dtype=np.float32)), int)

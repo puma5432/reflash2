@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 from torch.nn import functional as F
 
-import behavioral_clone as bc
+from ssf2_rl import bc
 
 
 def reward(before: dict, after: dict) -> float:
@@ -53,14 +53,16 @@ def update(model: bc.GRUPolicy, optimizer: torch.optim.Optimizer,
 
 
 def train(source: Path, output: Path, games: int, max_ticks: int, lr: float,
-          gamma: float, seed: int, project: str | None, stage: str = "battlefield") -> None:
+          gamma: float, seed: int, project: str | None, stage: str = "battlefield",
+          fighter: str | None = None) -> None:
     if output.exists():
         raise FileExistsError(f"Choose a new output path: {output}")
     if games < 1 or max_ticks < 1 or not 0 <= gamma <= 1 or not math.isfinite(lr) or lr <= 0:
         raise ValueError("Expected positive games, ticks and learning rate, and gamma in [0,1]")
     torch.set_num_threads(1)
     saved = torch.load(source, map_location="cpu", weights_only=True)
-    model, context, stage = bc.restore_model(saved, stage, "marth")
+    resolved_fighter = fighter or bc.checkpoint_fighters(saved)[0]
+    model, context, stage = bc.restore_model(saved, stage, resolved_fighter, resolved_fighter)
     if not isinstance(model, bc.GRUPolicy) or not model.fixed_settings:
         raise ValueError("Self-play requires a fixed-settings GRU or TransformerLike policy")
     model.requires_grad_(False)
@@ -69,7 +71,7 @@ def train(source: Path, output: Path, games: int, max_ticks: int, lr: float,
         model.dependencies.requires_grad_(True)
     optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=lr)
     config = dict(algorithm="head-reinforce", architecture=saved["architecture"], games=games, max_ticks=max_ticks,
-                  lr=lr, gamma=gamma, seed=seed, stage=stage, opponent="marth")
+                  lr=lr, gamma=gamma, seed=seed, stage=stage, fighter=resolved_fighter, opponent=resolved_fighter)
     output.parent.mkdir(parents=True, exist_ok=True)
     total_ticks = updates = 0
     with bc.tracking_run(project, config) as run:
@@ -79,7 +81,7 @@ def train(source: Path, output: Path, games: int, max_ticks: int, lr: float,
             for i, trace in enumerate(traces):
                 act, _, builder = bc.make_player(saved, model, context, stage, 1.,
                                                  seed + 2 * game + i, trajectory=trace)
-                players[i + 1] = bc.PolicyBot("marth", act, observation_builder=builder)
+                players[i + 1] = bc.PolicyBot(resolved_fighter, act, observation_builder=builder)
             rewards = []
             with closing(bc.SSF2Env(players=players, stage=stage, lives=1, lockstep=True,
                                     lockstep_mode="synchronous", coalesce_inputs=True,
@@ -117,6 +119,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--games", type=int, default=10)
     parser.add_argument("--stage", default="battlefield")
+    parser.add_argument("--fighter", help="character ID (default: checkpoint fighter)")
     parser.add_argument("--max-ticks", type=int, default=3600)
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--gamma", type=float, default=.99)
@@ -125,7 +128,7 @@ def main():
     args = parser.parse_args()
     try:
         train(args.source, args.output, args.games, args.max_ticks, args.lr,
-              args.gamma, args.seed, args.wandb_project, args.stage)
+              args.gamma, args.seed, args.wandb_project, args.stage, fighter=args.fighter)
     finally:
         bc.stop_game()
 

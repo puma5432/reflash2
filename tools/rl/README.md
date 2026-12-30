@@ -93,14 +93,16 @@ compare an RL candidate, replace only the first checkpoint. Use a new CSV
 path each time. No training occurs during evaluation.
 
 ```sh
-.venv/bin/python tools/rl/scripts/evaluate_mirrors.py "$MODEL" "$MODEL" \
+.venv/bin/python tools/rl/scripts/evaluate_mirrors.py "$CANDIDATE" "$PARENT" \
     waitingroom.csv --stage waitingroom --pairs 10 --seed 100
 ```
 
-Each pair swaps players and their sampling streams together, with fresh
-memory per game. Seeds govern policy sampling, not the entire AIR engine.
-Damage is dealt by the named seat. Draws and timeouts are separate.
-Use different seeds for a final held-out comparison.
+Each pair swaps players (including cross-character checkpoints such as Peach vs.
+Marth, resolved from checkpoint metadata or `--candidate-fighter` /
+`--parent-fighter`) and their sampling streams together, with fresh memory per
+game. Seeds govern policy sampling, not the entire AIR engine. Damage is dealt
+by the named seat. Draws and timeouts are separate. Use different seeds for a
+final held-out comparison.
 
 ```sh
 WANDB_MODE=offline .venv/bin/python tools/rl/scripts/self_play.py "$MODEL" \
@@ -253,11 +255,14 @@ to the desired total. In Colab set `resume = True` and reuse the run name.
 
 With the `rl` extra installed and the research build available, pass two
 different Marth vs. Lloyd replays from the same stage. The first is for
-training; the whole second replay is held out. The script selects Marth's
-slot, checks replay timing, and trains on 19 next-tick controls (no pause).
-`JUMP`, `JUMP2`, and `JUMP3` share a label: any of the three turns it on, and
-the policy emits the native `JUMP` bit. `TAP_JUMP` stays separate. Existing
-21-output checkpoints still play with their original bindings.
+training; the whole second replay is held out. The script selects the target
+fighter's slot (default `--fighter marth`; pass e.g. `--fighter peach`, repeat
+`--fighter` or pass `--fighter all` with `--match-context` for multi-fighter
+policies), checks replay timing, and trains on 18 next-tick controls (no pause).
+`JUMP`, `JUMP2`, and `JUMP3` share the `JUMP` label, and `SHIELD` and `SHIELD2`
+share the `SHIELD` label. `TAP_JUMP` stays separate. Existing 19- and 21-output
+checkpoints and 19-column `.npz` caches remain compatible without recapture.
+Reusable models, feature builders, and checkpoint loaders live in `ssf2_rl.bc`.
 It prints per-input precision and recall and compares against repeating the
 previous saved input, a baseline with access to the demonstrator's last input.
 Repeat `--extra-train MATCH.ssfrec` to add more training replays. The report

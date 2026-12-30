@@ -12,7 +12,7 @@ from onnx import numpy_helper
 import torch
 from torch import nn
 
-import behavioral_clone as bc
+from ssf2_rl import bc
 
 
 # The exporter uses positional constant names, not stable parameter names.
@@ -71,10 +71,11 @@ def captures(archive: Path, indices: list[int]) -> list[bc.ReplayPairs]:
             seen.add(digest)
             replay_path.write_bytes(raw)
             replay = bc.SSFRec.from_path(replay_path)
-            if bc.marth_match(replay, replay_path)[1] != "marth":
+            matches = bc.marth_match(replay, replay_path)
+            if matches[0][1] != "marth":
                 raise ValueError(f"Replay {index} is not a Marth mirror")
             cache.write_bytes(z.read(f"cache/v1-states-unclipped/{digest}.npz"))
-            pairs = bc.load_capture(cache, replay, embed_states=True)
+            pairs = bc.load_capture(cache, replay, embed_states=True, unclipped=True)
             bc.controller_profile(pairs)
             x, y, previous, stage = pairs
             result.append((torch.cat((x, bc.ledge_features(x, stage)), -1), y, previous, stage))

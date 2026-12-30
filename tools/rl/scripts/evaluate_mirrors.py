@@ -1,4 +1,4 @@
-"""Paired one-stock Marth matches between two frozen checkpoints."""
+"""Paired one-stock policy matches between two frozen checkpoints."""
 
 import argparse
 import csv
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-import behavioral_clone as bc
+from ssf2_rl import bc
 
 
 def schedule(pairs: int, seed: int):
@@ -42,22 +42,35 @@ def match(players, stage: str, max_ticks: int) -> dict:
                     p1_start_x=start[0], p2_start_x=start[1])
 
 
+def _resolve_fighter(saved: object, requested: str | None) -> str:
+    if requested is not None:
+        return requested
+    return bc.checkpoint_fighters(saved)[0] if isinstance(saved, dict) else "marth"
+
+
 def evaluate(candidate: Path, parent: Path, output: Path, stage: str, pairs: int,
-             seed: int, max_ticks: int) -> None:
+             seed: int, max_ticks: int, *, candidate_fighter: str | None = None,
+             parent_fighter: str | None = None) -> None:
     torch.set_num_threads(1)
+    loaded = [torch.load(path, map_location="cpu", weights_only=True) for path in (candidate, parent)]
+    fighters = [_resolve_fighter(loaded[0], candidate_fighter),
+                _resolve_fighter(loaded[1], parent_fighter)]
     policies = []
-    for path in (candidate, parent):
-        saved = torch.load(path, map_location="cpu", weights_only=True)
-        model, context, _ = bc.restore_model(saved, stage, "marth")
-        policies.append((saved, model.eval().requires_grad_(False), context))
+    for index, saved in enumerate(loaded):
+        fighter, opponent = fighters[index], fighters[1 - index]
+        if (fighter, opponent) == ("marth", "marth"):
+            model, context, _ = bc.restore_model(saved, stage, opponent)
+        else:
+            model, context, _ = bc.restore_model(saved, stage, opponent, fighter)
+        policies.append((saved, model.eval().requires_grad_(False), context, fighter))
     results = Counter()
     with output.open("x", newline="") as stream:
         for pair, slot, p1_seed, p2_seed in schedule(pairs, seed):
             players = {}
             for seat, stream_seed in enumerate((p1_seed, p2_seed), 1):
-                saved, model, context = policies[0 if seat == slot else 1]
+                saved, model, context, fighter = policies[0 if seat == slot else 1]
                 act, _, builder = bc.make_player(saved, model, context, stage, 1., stream_seed)
-                players[seat] = bc.PolicyBot("marth", act, observation_builder=builder)
+                players[seat] = bc.PolicyBot(fighter, act, observation_builder=builder)
             row = dict(candidate=candidate.name, parent=parent.name, stage=stage,
                        pair=pair, candidate_slot=slot, p1_seed=p1_seed, p2_seed=p2_seed,
                        **match(players, stage, max_ticks))
@@ -80,6 +93,8 @@ if __name__ == "__main__":
     parser.add_argument("parent", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--stage", default="waitingroom")
+    parser.add_argument("--candidate-fighter", help="candidate character ID (default: checkpoint fighter)")
+    parser.add_argument("--parent-fighter", help="parent character ID (default: checkpoint fighter)")
     parser.add_argument("--pairs", type=int, default=10)
     parser.add_argument("--seed", type=int, default=100)
     parser.add_argument("--max-ticks", type=int, default=3600)

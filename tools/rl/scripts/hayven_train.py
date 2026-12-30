@@ -11,7 +11,7 @@ import zlib
 import numpy as np
 import torch
 
-import behavioral_clone as bc
+from ssf2_rl import bc
 
 
 # VERI uses raw speeds rather than the live bridge's net speeds. Keep only

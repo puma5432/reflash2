@@ -137,4 +137,13 @@ __all__ = [
     "pick_chars",
     "raw_char_vec",
     "reward_delta",
+    "bc",
 ]
+
+
+def __getattr__(name: str):
+    if name == "bc":
+        import importlib
+
+        return importlib.import_module(".bc", __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

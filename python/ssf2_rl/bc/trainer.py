@@ -1,0 +1,380 @@
+"""MLP and recurrent (GRU / TransformerLike) supervised policy training."""
+
+from __future__ import annotations
+
+from collections import Counter
+from contextlib import nullcontext
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+import torch
+from torch import nn
+
+from ..game.controls import describe_mask
+from .features import (
+    BITS,
+    FEATURE_NAMES,
+    GAMEPLAY_COLUMNS,
+    GAME_BITS,
+    MIRROR_STAGES,
+    MOVE_FEATURES,
+    ReplayPairs,
+    STATE_FEATURES,
+    compare,
+    controller_profile,
+    holdout_metrics,
+    ledge_features,
+    match_features,
+    match_vocab,
+    mirror_replay,
+    tracking_run,
+)
+from .models import (
+    GRUPolicy,
+    make_model,
+    recurrent_batches,
+    sequence_inputs,
+    sequence_windows,
+)
+
+
+def fit(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    epochs: int,
+    lr: float,
+    batch_size: int = 256,
+) -> nn.Sequential:
+    model = make_model(y.shape[1]).to(x.device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    loss_fn = nn.BCEWithLogitsLoss()
+    for _ in range(epochs):
+        for batch in torch.randperm(len(x), device=x.device).split(batch_size):
+            optimizer.zero_grad()
+            loss_fn(model(x[batch]), y[batch]).backward()
+            optimizer.step()
+    return model.eval()
+
+
+def train_gru(
+    training: list[ReplayPairs],
+    holdout: ReplayPairs,
+    train_names: list[str],
+    holdout_name: str,
+    checkpoint: Path,
+    epochs: int,
+    *,
+    autoregressive: bool = False,
+    opponents: list[str] | None = None,
+    fixed_settings: bool = False,
+    stateful: bool = False,
+    mirror: bool = False,
+    geometry: bool = False,
+    motion_vocab: dict[str, int] | None = None,
+    wandb_project: str | None = None,
+    hidden_size: int = 256,
+    layers: int = 2,
+    save_best: bool = False,
+    residual_head: bool = False,
+    tx_like: bool = False,
+    lstm_head: bool = False,
+    device: torch.device = torch.device("cpu"),
+    batch_size: int = 32,
+    amp: bool = False,
+    eval_every: int = 1,
+    resume: Path | None = None,
+    save_latest: bool = False,
+    replay_hashes: tuple[str, ...] = (),
+    fighters: list[str] | None = None,
+    primary_fighter: str = "marth",
+    validation_match: tuple[str, str] = ("marth", "lloyd"),
+    observation_mask: list[int] | None = None,
+) -> None:
+    architecture = "tx_like" if tx_like else "gru"
+    autoregressive = autoregressive or residual_head or lstm_head
+    original_count = len(training)
+    if fighters is not None and (opponents is None or len(fighters) != original_count):
+        raise ValueError("Each fighter needs a matching opponent and training sequence")
+    if mirror:
+        extra = [i for i, p in enumerate(training) if p[3] in MIRROR_STAGES]
+        if not extra:
+            raise ValueError("No training replay supports mirroring")
+        training = training + [mirror_replay(training[i]) for i in extra]
+        if opponents is not None:
+            opponents = opponents + [opponents[i] for i in extra]
+        if fighters is not None:
+            fighters = fighters + [fighters[i] for i in extra]
+        print(f"Mirrored {len(extra)} of {original_count} training replays")
+    vocab = contexts = val_context = None
+    if opponents is not None:
+        matches = [(pairs[3], opp) for pairs, opp in zip(training, opponents, strict=True)]
+        vocab = match_vocab(matches)
+        if fighters is not None:
+            vocab["fighters"] = sorted(set(fighters))
+        contexts = [
+            match_features(vocab, *match, fighters[i] if fighters else primary_fighter)
+            for i, match in enumerate(matches)
+        ]
+        val_context = match_features(vocab, holdout[3], validation_match[1], validation_match[0])
+    profile = None
+    if fixed_settings:
+        counts: Counter[int] = Counter()
+        for pairs in training[:original_count]:
+            counts[controller_profile(pairs)] += len(pairs[0])
+        profile = counts.most_common(1)[0][0]
+        controller_profile(holdout)
+        print(f"Fixed playback settings: {describe_mask(profile) or 'none'}")
+    embed_states = training[0][0].shape[1] in (len(STATE_FEATURES), len(MOVE_FEATURES))
+    if (training[0][0].shape[1] == len(MOVE_FEATURES)) != (motion_vocab is not None):
+        raise ValueError("Motion features and vocabulary must be provided together")
+    if geometry:
+
+        def augment(p: ReplayPairs) -> ReplayPairs:
+            x, y, previous, stage = p
+            return torch.cat((x, ledge_features(x, stage)), dim=-1), y, previous, stage
+
+        training = [augment(p) for p in training]
+        holdout = augment(holdout)
+    length = 80
+    lengths = [(len(p[0]) + length - 1) // length for p in training]
+    seq_count = len(training)
+    inputs, targets, valid = sequence_windows(
+        training, length, contexts, gameplay_only=fixed_settings
+    )
+    del training
+    pin = device.type == "cuda"
+    if pin:
+        inputs = inputs.pin_memory()
+        targets = targets.pin_memory()
+        valid = valid.pin_memory()
+    model = GRUPolicy(
+        embed_states,
+        autoregressive=autoregressive,
+        fixed_settings=fixed_settings,
+        hidden_size=hidden_size,
+        layers=layers,
+        motion_size=len(motion_vocab) + 1 if motion_vocab else 0,
+        geometry=geometry,
+        residual_head=residual_head,
+        tx_like=tx_like,
+        lstm_head=lstm_head,
+        context_dim=0 if val_context is None else val_context.numel(),
+    )
+    model.to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.0003)
+    scaler = torch.amp.GradScaler("cuda") if amp else None
+    loss_fn = nn.BCEWithLogitsLoss()
+    count = int(valid.sum())
+    print(f"{architecture.upper()}: {sum(p.numel() for p in model.parameters()):,} parameters; "
+          f"{count:,} pairs from {seq_count} sequences")
+
+    def train_epoch() -> float:
+        model.train()
+        total = torch.zeros((), device=device)
+        hidden = None
+        batches = (
+            recurrent_batches(lengths, batch_size)
+            if stateful
+            else ((batch, None) for batch in torch.randperm(len(inputs)).split(batch_size))
+        )
+        for batch, lanes in batches:
+            optimizer.zero_grad()
+            carry = None if lanes is None or hidden is None else hidden[:, lanes].detach()
+            xb = inputs[batch].to(device, non_blocking=pin)
+            labels = targets[batch].to(device, non_blocking=pin)
+            mask = valid[batch].to(device, non_blocking=pin)
+            with torch.autocast("cuda") if amp else nullcontext():
+                logits, hidden = model(xb, carry)
+                if model.dependencies is not None:
+                    logits = model.dependencies(logits, labels)
+                losses = nn.functional.binary_cross_entropy_with_logits(
+                    logits, labels, reduction="none"
+                )
+                summed = (losses.mean(-1) * mask).sum()
+                loss = summed / mask.sum()
+            if scaler is None:
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                optimizer.step()
+            else:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            total += summed.detach()
+        return total.item() / count
+
+    config = dict(
+        architecture=architecture,
+        hidden_size=hidden_size,
+        layers=layers,
+        epochs=epochs,
+        seed=torch.initial_seed(),
+        parameters=sum(p.numel() for p in model.parameters()),
+        pairs=count,
+        train_replays=len(train_names),
+        sequences=seq_count,
+        unroll=length,
+        batch_size=batch_size,
+        amp=amp,
+        learning_rate=optimizer.param_groups[0]["lr"],
+        embed_states=embed_states,
+        embed_moves=bool(motion_vocab),
+        match_context=bool(vocab),
+        autoregressive=autoregressive,
+        residual_head=residual_head,
+        lstm_head=lstm_head,
+        mirror_stages=sorted(MIRROR_STAGES) if mirror else [],
+        fixed_settings=fixed_settings,
+        stateful=stateful,
+        mirror=mirror,
+        geometry=geometry,
+    )
+    actual = holdout[1].numpy().astype(bool)
+    val_targets = holdout[1][:, GAMEPLAY_COLUMNS] if fixed_settings else holdout[1]
+    val_targets = val_targets.to(device)
+    val_inputs = sequence_inputs(holdout, val_context).unsqueeze(0).to(device)
+    best_loss = float("inf")
+    best_path = checkpoint.with_name(f"{checkpoint.stem}.best{checkpoint.suffix}")
+    latest_path = checkpoint.with_name(f"{checkpoint.stem}.latest{checkpoint.suffix}")
+    signature = {k: v for k, v in config.items() if k != "epochs"}
+    signature.update(
+        replays=replay_hashes,
+        names=train_names,
+        holdout=holdout_name,
+        vocab=vocab,
+        motions=motion_vocab,
+    )
+    if fighters is not None or observation_mask is not None or primary_fighter != "marth":
+        signature.update(
+            fighters=fighters,
+            primary_fighter=primary_fighter,
+            validation_match=validation_match,
+            observation_mask=observation_mask,
+        )
+    start = 1
+    if resume is not None:
+        state = torch.load(resume, map_location="cpu", weights_only=True)
+        if state.get("signature") != signature:
+            raise ValueError(
+                "Resume requires a matching .latest checkpoint, replay order and training settings"
+            )
+        start = state["epoch"] + 1
+        if start > epochs:
+            raise ValueError("--gru-epochs must exceed the last completed epoch")
+        model.load_state_dict(state["weights"])
+        optimizer.load_state_dict(state["optimizer"])
+        if scaler is not None:
+            scaler.load_state_dict(state["scaler"])
+        best_loss = state["best_loss"]
+        torch.set_rng_state(state["rng"])
+        del state
+
+    def snapshot(epoch: int) -> None:
+        if save_latest or resume is not None:
+            temp = latest_path.with_suffix(latest_path.suffix + ".tmp")
+            torch.save(
+                dict(
+                    signature=signature,
+                    epoch=epoch,
+                    weights=model.state_dict(),
+                    optimizer=optimizer.state_dict(),
+                    rng=torch.get_rng_state(),
+                    scaler=scaler.state_dict() if scaler else None,
+                    best_loss=best_loss,
+                ),
+                temp,
+            )
+            temp.replace(latest_path)
+
+    saved_fighters = (
+        sorted(set(fighters))
+        if fighters is not None
+        else ([primary_fighter] if primary_fighter != "marth" else None)
+    )
+
+    def save(path: Path, epoch: int, bce: float) -> None:
+        payload = {
+            "architecture": architecture,
+            "epochs": epoch,
+            "weights": model.state_dict(),
+            "holdout_bce": bce,
+            "hidden_size": hidden_size,
+            "layers": layers,
+            "autoregressive": autoregressive,
+            "residual_head": residual_head,
+            "match_vocab": vocab,
+            "lstm_head": lstm_head,
+            "mirror_stages": config["mirror_stages"],
+            "features": (
+                MOVE_FEATURES
+                if motion_vocab
+                else STATE_FEATURES
+                if embed_states
+                else FEATURE_NAMES
+            ),
+            "motion_vocab": motion_vocab,
+            "bits": (GAME_BITS if fixed_settings else BITS).tolist(),
+            "stage": holdout[3],
+            "settings_mask": profile,
+            "stateful": stateful,
+            "mirror": mirror,
+            "geometry": geometry,
+            "train_replays": train_names,
+            "holdout_replay": holdout_name,
+            "observation_mask": observation_mask,
+        }
+        if saved_fighters is not None:
+            payload["fighters"] = saved_fighters
+        torch.save(payload, path)
+
+    with tracking_run(wandb_project, config) as run:
+        for epoch in range(start, epochs + 1):
+            before = perf_counter()
+            loss = train_epoch()
+            elapsed = perf_counter() - before
+            print(
+                f"Epoch {epoch}/{epochs}: BCE {loss:.5f} | {elapsed:.2f}s | "
+                f"{count / elapsed:,.0f} pairs/s",
+                flush=True,
+            )
+            if epoch != epochs and (epoch % eval_every or (run is None and not save_best)):
+                if run is not None:
+                    run.log({"epoch": epoch, "train/bce": loss})
+                snapshot(epoch)
+                continue
+            model.eval()
+            with torch.inference_mode():
+                logits, _ = model(val_inputs)
+                predicted = model.generate(logits[0]).bool().cpu().numpy()
+                if fixed_settings:
+                    full = holdout[2].copy()
+                    full[:, GAMEPLAY_COLUMNS] = predicted
+                    predicted = full
+                teacher = logits[0]
+                if model.dependencies is not None:
+                    teacher = model.dependencies(teacher, val_targets)
+                bce = loss_fn(teacher, val_targets).item()
+                if not np.isfinite(bce):
+                    raise ValueError(f"Nonfinite holdout loss at epoch {epoch}")
+                if save_best and bce < best_loss:
+                    best_loss = bce
+                    save(best_path, epoch, bce)
+                    print(f"Best holdout BCE {bce:.5f} at epoch {epoch}: {best_path}")
+                if run is not None:
+                    run.log(
+                        {
+                            "epoch": epoch,
+                            "train/bce": loss,
+                            "holdout/bce": bce,
+                            **holdout_metrics(predicted, holdout[2], actual),
+                        }
+                    )
+                if epoch == epochs:
+                    print("Holdout with human input history, deterministic threshold:")
+                    compare(predicted, holdout[2], actual)
+                    save(checkpoint, epoch, bce)
+            snapshot(epoch)
+    print(f"Saved {checkpoint}")

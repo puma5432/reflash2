@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from xml.dom import minidom
 
-from behavioral_clone import CPU, PolicyBot, SSF2Env, _load_player
+from ssf2_rl.bc import CPU, PolicyBot, SSF2Env, _load_player
 from ssf2_rl.game.launcher import _resolve_air_sdk, _resolve_payload, port_open
 
 
