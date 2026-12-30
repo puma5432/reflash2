@@ -5,9 +5,16 @@ FFDec.app
 build/swf_checkpoints/
 decompiled/
 .macos/
+models/
+notebooks/rl-experiments/
+*.pt
+*.onnx
+*.ssfrec
+ssf2*.zip
 notebooks/data/*
 !notebooks/data/toy/
 !notebooks/data/toy/**
+!notebooks/data/toy/*.ssfrec
 
 # Tools
 .venv/
@@ -16,3 +23,4 @@ wandb/
 python/ssf2_rl.egg-info/
 *.DS_Store
 .vscode/
+*.code-workspace

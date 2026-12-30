@@ -22,6 +22,11 @@ class PolicyBot(Bot):
         self._policy, self.name = policy, name
         self._observation_builder = observation_builder
 
+    def reset(self) -> None:
+        reset_fn = getattr(self._policy, "reset", None)
+        if callable(reset_fn):
+            reset_fn()
+
     def act(self, state: dict, me_id: int) -> int:
         action = self._policy(self._observation_builder(state, me_id))
         if isinstance(action, bool) or not isinstance(action, (int, np.integer)):

@@ -19,7 +19,10 @@ rsync -a \
   --exclude 'Adobe AIR/' \
   --exclude 'install/' \
   --exclude 'discord_game_sdk.dll' \
+  --exclude 'data/' \
+  --exclude 'swf_checkpoints/' \
   "$REPO_ROOT/build/" "$PAYLOAD/"
+ln -s "../../build/data" "$PAYLOAD/data"
 
 EXT_DIR="$PAYLOAD/META-INF/AIR/extensions"
 

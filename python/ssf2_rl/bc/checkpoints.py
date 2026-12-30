@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from ..policy.bots.policy import PolicyBot
 from ..policy.observation import build_obs
 from .features import (
     BITS,
@@ -163,22 +164,36 @@ def make_player(
         LEGACY_STATE_FEATURES,
         LEGACY_MOVE_FEATURES,
     )
-    hidden = None
-    previous = (
+    initial_previous = (
         torch.from_numpy((input_bits & profile) != 0).float()
         if fixed
         else torch.zeros(len(output_bits))
     )
+    hidden = None
+    previous = initial_previous.clone()
     generator = torch.Generator().manual_seed(seed)
 
-    @torch.inference_mode()
-    def policy(obs: np.ndarray) -> int:
-        nonlocal hidden, previous
+    def _prepare_obs(obs: np.ndarray) -> torch.Tensor:
         x = features(obs)
         if saved.get("observation_mask"):
             x[saved["observation_mask"]] = 0
         if geometry:
             x = torch.cat((x, ledge_features(x, stage)))
+        return x
+
+    def reset_state() -> None:
+        nonlocal hidden, previous
+        hidden = None
+        previous = initial_previous.clone()
+
+    @torch.inference_mode()
+    def peek_input(obs: np.ndarray) -> torch.Tensor:
+        return torch.cat((_prepare_obs(obs), previous, context))
+
+    @torch.inference_mode()
+    def policy(obs: np.ndarray) -> int:
+        nonlocal hidden, previous
+        x = _prepare_obs(obs)
         if isinstance(model, GRUPolicy):
             inputs = torch.cat((x, previous, context))
             output, hidden = model(inputs.view(1, 1, -1), hidden)
@@ -192,6 +207,9 @@ def make_player(
         else:
             previous = choose(model(x), temperature, generator)
         return int(output_bits[previous.bool().numpy()].sum())
+
+    policy.reset = reset_state  # type: ignore[attr-defined]
+    policy.peek_input = peek_input  # type: ignore[attr-defined]
 
     if is_legacy_v1:
         builder = legacy_state_observation if embed_states else build_obs
@@ -243,3 +261,27 @@ def load_policy(
         checkpoint, temperature, seed, stage=stage, opponent=opponent, fighter=fighter
     )
     return policy, stage
+
+
+def load_bot(
+    checkpoint: str | Path,
+    *,
+    opponent: str = "marth",
+    stage: str | None = None,
+    fighter: str | None = None,
+    temperature: float = 1.0,
+    seed: int = 0,
+) -> PolicyBot:
+    """Load a trained BC/RL checkpoint directly as a ready-to-play ``PolicyBot``."""
+    ckpt_path = Path(checkpoint)
+    saved = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    resolved_fighter = fighter or checkpoint_fighters(saved)[0]
+    predict, _, builder = _load_player(
+        ckpt_path,
+        temperature,
+        seed,
+        stage=stage,
+        opponent=opponent,
+        fighter=resolved_fighter,
+    )
+    return PolicyBot(resolved_fighter, predict, name=ckpt_path.stem, observation_builder=builder)

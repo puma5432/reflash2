@@ -6,7 +6,7 @@ from ..game.launcher import stop_game
 from ..game.players import CPU
 from ..policy.bots.policy import PolicyBot
 from ..policy.observation import build_obs
-from .checkpoints import _load_player, checkpoint_fighters, load_policy, make_player, restore_model
+from .checkpoints import _load_player, checkpoint_fighters, load_bot, load_policy, make_player, restore_model
 from .features import (
     BITS,
     BIT_NAMES,
@@ -149,6 +149,7 @@ __all__ = [
     "holdout_metrics",
     "ledge_features",
     "legacy_state_observation",
+    "load_bot",
     "load_capture",
     "load_policy",
     "make_model",

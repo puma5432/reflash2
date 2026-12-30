@@ -94,3 +94,145 @@ def test_cross_character_evaluation_swaps_fighters_with_seats(tmp_path, monkeypa
                      "battlefield", 1, 50, 100)
     assert restored == [("peach", "marth", "battlefield"), ("marth", "peach", "battlefield")]
     assert seats == [("peach", "marth"), ("marth", "peach")]
+
+
+def test_gae_and_analytic_bernoulli_kl_stability():
+    rewards = torch.tensor([0.0, 0.5, 1.0])
+    zeros = torch.zeros_like(rewards)
+    adv_mc, vt_mc = sp.compute_gae(rewards, zeros, gamma=0.5, gae_lambda=1.0)
+    torch.testing.assert_close(adv_mc, sp.returns([0.0, 0.5, 1.0], 0.5)[0])
+    torch.testing.assert_close(vt_mc, adv_mc)
+
+    # Timeout bootstrap propagates V(s_T) through gamma * gae_lambda.
+    adv_boot, _ = sp.compute_gae(rewards, zeros, gamma=0.5, gae_lambda=0.8, bootstrap=torch.tensor(2.0))
+    assert adv_boot[-1].item() == pytest.approx(1.0 + 0.5 * 2.0)
+
+    logits = torch.tensor([[-40.0, 0.0, 2.5, 40.0]])
+    assert sp.bernoulli_kl(logits, logits).item() == pytest.approx(0.0, abs=1e-6)
+    shifted = logits + torch.tensor([[0.0, 1.5, -1.0, 0.0]])
+    kl = sp.bernoulli_kl(shifted, logits)
+    ent = sp.bernoulli_entropy(logits)
+    assert torch.isfinite(kl).all() and kl.item() > 0.0
+    assert torch.isfinite(ent).all() and ent.item() > 0.0
+
+
+@pytest.mark.parametrize("tx_like", [False, True])
+@pytest.mark.parametrize("unfreeze_last", [False, True])
+def test_ppo_bckl_update_and_unfreeze_last(tx_like, unfreeze_last):
+    import copy
+
+    bc = sp.bc
+    torch.manual_seed(7)
+    model = bc.GRUPolicy(
+        embed_states=True,
+        hidden_size=16,
+        layers=2,
+        fixed_settings=True,
+        autoregressive=True,
+        lstm_head=True,
+        tx_like=tx_like,
+    )
+    anchor = copy.deepcopy(model).eval()
+    anchor.requires_grad_(False)
+    backbone_trainable = sp.configure_trainable(model, unfreeze_last=unfreeze_last)
+    assert backbone_trainable is unfreeze_last
+    critic = sp.ValueCritic(16)
+    params = [p for p in (*model.parameters(), *critic.parameters()) if p.requires_grad]
+    optimizer = torch.optim.Adam(params, lr=1e-3)
+
+    saved = dict(
+        settings_mask=0,
+        bits=bc.GAME_BITS.tolist(),
+        features=bc.STATE_FEATURES,
+    )
+    trajs = []
+    for seed_idx, sign in ((0, 1.0), (1, -1.0)):
+        trace = []
+        act, _, _ = bc.make_player(saved, model, torch.empty(0), "battlefield", 1.0, seed_idx, trajectory=trace)
+        obs = torch.zeros(len(bc.STATE_FEATURES)).numpy()
+        for _ in range(12):
+            act(obs)
+        term_in = act.peek_input(obs)
+        rew = torch.linspace(0.0, sign, 12)
+        trajs.append(
+            sp.RolloutTrajectory(
+                inputs=torch.stack([p[0] for p in trace]),
+                actions=torch.stack([p[1] for p in trace]),
+                rewards=rew,
+                terminal_input=term_in,
+            )
+        )
+
+    first_layer_param = (
+        model.tx.blocks[0].lstm.weight_hh_l0 if tx_like else model.gru.weight_hh_l0
+    ).detach().clone()
+    top_layer_param = (
+        model.tx.blocks[-1].lstm.weight_hh_l0 if tx_like else model.gru.weight_hh_l1
+    ).detach().clone()
+    head_before = model.head.weight.detach().clone()
+
+    metrics = sp.ppo_update(
+        model,
+        critic,
+        anchor,
+        optimizer,
+        trajs,
+        ppo_epochs=3,
+        chunk_len=5,
+        batch_chunks=2,
+        kl_coef=0.1,
+        target_kl=None,
+        backbone_trainable=backbone_trainable,
+    )
+    assert metrics["updated"] == 1
+    assert metrics["ppo_epochs_ran"] == 3
+    assert metrics["bc_kl"] >= 0.0
+    assert not torch.equal(head_before, model.head.weight)
+
+    first_after = model.tx.blocks[0].lstm.weight_hh_l0 if tx_like else model.gru.weight_hh_l0
+    top_after = model.tx.blocks[-1].lstm.weight_hh_l0 if tx_like else model.gru.weight_hh_l1
+    assert torch.equal(first_layer_param, first_after)
+    if unfreeze_last:
+        assert not torch.equal(top_layer_param, top_after)
+    else:
+        assert torch.equal(top_layer_param, top_after)
+
+
+def test_load_bot_resets_recurrent_state_on_rematch(tmp_path):
+    bc = sp.bc
+    model = bc.GRUPolicy(hidden_size=16, fixed_settings=True, tx_like=True)
+    ckpt = tmp_path / "bot.pt"
+    torch.save(
+        dict(
+            architecture="tx_like",
+            weights=model.state_dict(),
+            hidden_size=16,
+            layers=2,
+            autoregressive=False,
+            residual_head=False,
+            lstm_head=False,
+            match_vocab=None,
+            features=bc.FEATURE_NAMES,
+            bits=bc.GAME_BITS.tolist(),
+            stage="battlefield",
+            settings_mask=0,
+        ),
+        ckpt,
+    )
+    bot = bc.load_bot(ckpt, opponent="peach", stage="battlefield", temperature=0.0)
+    frame = {
+        "frame": 1,
+        "paused": 0,
+        "chars": [
+            {"id": 1, "x": -50.0, "y": 0.0, "nxs": 0.0, "nys": 0.0, "facing": 1, "damage": 0.0, "stocks": 4,
+             "ground": 1, "jumpCount": 0, "shieldPower": 100.0, "shielding": 0, "hitstun": 0, "atkFrame": 0,
+             "atkExec": 0.0, "hanging": 0, "dead": 0, "controls": 0},
+            {"id": 2, "x": 50.0, "y": 0.0, "nxs": 0.0, "nys": 0.0, "facing": 0, "damage": 0.0, "stocks": 4,
+             "ground": 1, "jumpCount": 0, "shieldPower": 100.0, "shielding": 0, "hitstun": 0, "atkFrame": 0,
+             "atkExec": 0.0, "hanging": 0, "dead": 0, "controls": 0},
+        ],
+    }
+    first_pass = [bot.act(frame, 2) for _ in range(5)]
+    bot.reset()
+    second_pass = [bot.act(frame, 2) for _ in range(5)]
+    assert first_pass == second_pass

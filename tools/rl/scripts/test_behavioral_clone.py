@@ -1007,3 +1007,46 @@ def test_init_from_and_lr_finetune_with_vocab_expansion(tmp_path):
     assert ft_saved["match_vocab"]["stages"] == ["battlefield", "draculascastle"]
     assert ft_saved["match_vocab"]["opponents"] == ["kirby", "tails"]
     assert ft_saved["fighters"] == ["peach"]
+
+
+def test_lazy_window_store_matches_eager_sequence_windows():
+    from ssf2_rl.bc import LazyWindowStore
+
+    g = torch.Generator().manual_seed(7)
+    x1 = torch.randn((115, len(bc.STATE_FEATURES)), generator=g)
+    x1[:, -2:] = torch.randint(0, 10, (115, 2), generator=g).float()
+    y1 = (torch.rand((115, len(bc.BITS)), generator=g) > 0.7).float()
+    prev1 = (torch.rand((115, len(bc.BITS)), generator=g) > 0.7).numpy()
+
+    x2 = torch.randn((65, len(bc.STATE_FEATURES)), generator=g)
+    x2[:, -2:] = torch.randint(0, 10, (65, 2), generator=g).float()
+    y2 = (torch.rand((65, len(bc.BITS)), generator=g) > 0.7).float()
+    prev2 = (torch.rand((65, len(bc.BITS)), generator=g) > 0.7).numpy()
+
+    p1 = (x1.clone(), y1.clone(), prev1.copy(), "battlefield")
+    p2 = (x2.clone(), y2.clone(), prev2.copy(), "towerofsalvation")
+    contexts = [torch.tensor([1.0, 0.0]), torch.tensor([0.0, 1.0]), torch.tensor([1.0, 0.0])]
+
+    eager_list = [p1, p2, bc.mirror_replay(p1)]
+    eager_geo = [
+        (torch.cat((x, bc.ledge_features(x, st)), dim=-1), y, pr, st)
+        for x, y, pr, st in eager_list
+    ]
+    exp_x, exp_y, exp_valid = bc.sequence_windows(eager_geo, 80, contexts, gameplay_only=True)
+
+    store = LazyWindowStore(
+        [(x1.clone(), y1.clone(), prev1.copy(), "battlefield"), (x2.clone(), y2.clone(), prev2.copy(), "towerofsalvation")],
+        length=80,
+        mirror=True,
+        geometry=True,
+        contexts=contexts,
+        gameplay_only=True,
+    )
+    assert store.xs[0].dtype == torch.float16
+    assert len(store) == len(exp_x)
+    assert store.total_pairs == int(exp_valid.sum())
+    got_x, got_y, got_valid = store.fetch(torch.arange(len(store)))
+    assert got_x.dtype == torch.float32
+    assert torch.equal(got_valid, exp_valid)
+    assert torch.equal(got_y, exp_y)
+    torch.testing.assert_close(got_x, exp_x, rtol=1e-3, atol=1e-3)

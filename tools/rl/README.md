@@ -37,7 +37,7 @@ With the `rl` extra and `onnx` installed, run from the repository root:
 
 ```sh
 PYTHONPATH=tools/rl/scripts .venv/bin/python -m slippi_probe \
-    models/marth_d18_ditto_v3.onnx ssf2.zip notebooks/slippi-marth-probe.pt
+    models/marth_d18_ditto_v3.onnx models/exports/ssf2.zip models/slippi-probes/slippi-marth-probe.pt
 ```
 
 Use a new output path. The importer checks the exact model digest because the
@@ -107,19 +107,23 @@ final held-out comparison.
 
 ```sh
 WANDB_MODE=offline .venv/bin/python tools/rl/scripts/self_play.py "$MODEL" \
-    marth-self-play.pt --stage waitingroom --games 10 --wandb-project ssf2-rl
+    marth-self-play.pt --stage battlefield --games 20 --rollout-games 4 --workers 2 \
+    --kl-coef 0.05 --wandb-project ssf2-rl
 ```
 
-Use a fixed-settings supervised GRU or TransformerLike checkpoint and a new output path. One policy plays
-both sides on the selected stage (training defaults to Battlefield) with independent memory and sampling streams at
-temperature 1. The recurrent backbone and embeddings stay frozen. Each one-stock game
-contributes both trajectories to one REINFORCE update of the controller head
-and its dependencies. Reward is net positive damage inflicted divided by 100
-plus net stocks taken; P2 receives the opposite. Returns stop at KO or the
-3600-tick cap, without bootstrapping. Defaults: `--gamma .99 --lr 1e-5`.
-Games without reward are skipped. Use the output like a normal playback
-checkpoint. Further runs start a new optimizer. Mirror wins measure seat
-balance, not improvement; evaluate against a fixed opponent.
+Use a fixed-settings supervised GRU or TransformerLike checkpoint and a new
+output path. By default (`--algorithm ppo`), `self_play.py` runs chunked
+recurrent **PPO + GAE + Value Critic + BC-KL regularization** (`--gamma .99
+--gae-lambda .95 --clip-eps .2 --kl-coef .05 --vf-coef .5 --ppo-epochs 4
+--lr 3e-5`), keeping an analytic KL anchor to the frozen initial BC policy so
+on-policy updates sharpen damage/KO conversion without policy collapse, while
+playing `--anchor-opponent-prob 0.25` of games against the frozen BC anchor
+(or against a fixed `--opponent-checkpoint`, including cross-character matchups)
+and supporting up to 4 parallel AIR rollout workers (`--workers 1..4`). Pass
+`--unfreeze-last` to also fine-tune the top recurrent block/layer, or
+`--algorithm reinforce` for the legacy single-game head REINFORCE baseline.
+Interactive Human-vs-Bot play is demonstrated in
+[`notebooks/n6_play_vs_bot.ipynb`](../../notebooks/n6_play_vs_bot.ipynb).
 
 ### Replay-backed save points
 

@@ -252,6 +252,8 @@ class GRUPolicy(nn.Module):
     ) -> None:
         super().__init__()
         self.obs_dim = obs_dim
+        self.hidden_size = hidden_size
+        self.layers = layers
         self.input_bits_count = len(input_bits)
         self.gameplay_columns = np.asarray([BIT_NAMES[b] not in SETTING_NAMES for b in input_bits])
         self.state_embedding = nn.Embedding(STATE_COUNT, EMBED_DIM) if embed_states else None
@@ -291,11 +293,23 @@ class GRUPolicy(nn.Module):
             else None
         )
 
-    def forward(
+    def initial_state(
+        self,
+        batch_size: int = 1,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        param = self.head.weight
+        dev = param.device if device is None else device
+        dt = param.dtype if dtype is None else dtype
+        depth = 2 * self.layers if self.tx is not None else self.layers
+        return torch.zeros((depth, batch_size, self.hidden_size), device=dev, dtype=dt)
+
+    def encode(
         self,
         inputs: torch.Tensor,
         hidden: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.state_embedding is not None:
             obs = inputs[..., : self.obs_dim]
             ids = inputs[..., self.obs_dim : self.obs_dim + 2]
@@ -307,13 +321,24 @@ class GRUPolicy(nn.Module):
             inputs = torch.cat((obs, embedded, buttons), dim=-1)
         backbone = self.tx if self.tx is not None else self.gru
         outputs, hidden = backbone(inputs, hidden)
+        return outputs, hidden, inputs
+
+    def head_from_encoded(self, outputs: torch.Tensor, embedded_inputs: torch.Tensor) -> torch.Tensor:
         base = self.head(outputs)
         if isinstance(self.dependencies, ConditionedButtons):
-            previous = inputs[..., self.previous_start : self.previous_start + self.input_bits_count]
+            previous = embedded_inputs[..., self.previous_start : self.previous_start + self.input_bits_count]
             if self.fixed_settings:
                 previous = previous[..., self.gameplay_columns]
             base = torch.cat((base, previous), dim=-1)
-        return base, hidden
+        return base
+
+    def forward(
+        self,
+        inputs: torch.Tensor,
+        hidden: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        outputs, hidden, embedded = self.encode(inputs, hidden)
+        return self.head_from_encoded(outputs, embedded), hidden
 
     def generate(
         self,
