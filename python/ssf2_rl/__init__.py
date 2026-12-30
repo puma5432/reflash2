@@ -1,6 +1,16 @@
 """Public API for SSF2 research environments and policy tooling."""
 
-from .data import Episode, ReplayItemSettings, ReplayMatchSettings, ReplayPlayerSettings, SSFRec, load_ssfrec
+from .data import (
+    Episode,
+    HAYVEN_GAME_VERSION,
+    ReplayItemSettings,
+    ReplayMatchSettings,
+    ReplayPlayerSettings,
+    SSFRec,
+    load_hayven_veri,
+    load_ssfrec,
+    verify_hayven_episode,
+)
 from .env import SSF2Env
 from .game.catalog import CHARACTERS, RANDOM, STAGES, Character, Stage
 from .game.controls import (

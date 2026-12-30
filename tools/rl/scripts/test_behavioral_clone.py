@@ -853,3 +853,157 @@ def test_v2_combat_and_nearest_projectile_features():
     assert obs[idx("me_proj_active")] == 1.0
     assert obs[idx("me_proj_dx")] == pytest.approx(-40.0 / 400.0)
     assert obs[idx("me_proj_vx")] == pytest.approx(12.5 / 25.0)
+
+
+def test_hayven_v2_ssfrec_veri_and_control_canonicalization(tmp_path):
+    import json
+    import struct
+    import zlib
+    from ssf2_rl import Episode, SSFRec, load_hayven_veri, verify_hayven_episode
+    from ssf2_rl.game.controls import ATTACK, AUTO_DASH, C_DOWN, C_LEFT, C_RIGHT, C_UP, DOWN, RIGHT, TAP_JUMP, UP
+
+    header = {
+        "version": "1.4.0.1",
+        "formatVersion": 2,
+        "buildNumber": 624,
+        "protocolVersion": 85,
+        "gameplayHz": 30,
+        "gameMode": 17,
+        "randSeed": 42,
+        "frameCount": 4,
+        "playerCount": 4,
+        "name": "puma5432 (Peach) vs Rival (Kirby)",
+        "timestamp": "Tue Dec 29 22:00:00 GMT-0500 2026",
+        "matchSettings": {"stage": "draculascastle", "lives": 4, "hazards": False, "randSeed": 42},
+        "itemSettings": {"frequency": 0, "items": {}},
+        "playerSettings": [
+            {"exist": True, "human": True, "character": "peach", "name": "puma5432", "lives": 4},
+            {"exist": True, "human": True, "character": "kirby", "name": "Rival", "lives": 4},
+        ],
+    }
+    header_bytes = json.dumps(header).encode("utf-8")
+    # Row 0 is padding; rows 1..3 are ticks 1..3 (tick 4 clamps to row 3).
+    p1_inpt = [
+        0,
+        bc.C_FIRM_BIT | TAP_JUMP,
+        bc.C_FIRM_BIT | TAP_JUMP | RIGHT,
+        bc.C_FIRM_BIT | TAP_JUMP | ATTACK,
+    ]
+    p2_inpt = [
+        0,
+        bc.TILT_STICK_BIT | AUTO_DASH | C_UP,          # grounded tilt-stick -> UP | ATTACK
+        bc.TILT_STICK_BIT | AUTO_DASH | bc.S_ATTACK_BIT | DOWN,  # S_ATTACK + DOWN -> C_DOWN smash
+        bc.TILT_STICK_BIT | AUTO_DASH | (1 << 25),     # C_ALT_RIGHT in hitstun -> C_RIGHT
+    ]
+    inpt = bytearray(struct.pack(">4sII", b"INPT", 4, 4))
+    for f in range(4):
+        inpt += struct.pack(">IIII", p1_inpt[f], p2_inpt[f], 0, 0)
+    chkp = struct.pack(">4sI", b"CHKP", 0)
+    veri = bytearray(struct.pack(">4sI", b"VERI", 3))
+    for vf, (s1, s2) in enumerate(((0, 5), (1, 14), (10, 20)), start=2):
+        vals = [2.0, -50.0, 0.0, 0.0, 0.0, 0.0, float(s1), 1.0, 4.0, 50.0, 0.0, 0.0, 0.0, 12.0, float(s2), 0.0, 4.0]
+        veri += struct.pack(f">II{len(vals)}f", vf, len(vals), *vals)
+    payload = zlib.compress(struct.pack(">H", len(header_bytes)) + header_bytes + bytes(inpt) + chkp + bytes(veri))
+    rec_path = tmp_path / "hayven_match.ssfrec"
+    rec_path.write_bytes(payload)
+
+    decoded = SSFRec.from_path(rec_path)
+    assert decoded.version == "hayven-1.6"
+    assert decoded.frame_count == 3
+    assert decoded.characters == ("peach", "kirby")
+    assert bc.fighter_matches(decoded, rec_path, ("all",), player_names=("PUMA5432",)) == [(0, "peach", "kirby")]
+    assert len(load_hayven_veri(rec_path)) == 3
+
+    frames = [
+        {
+            "frame": 1,
+            "chars": [
+                {"id": 1, "x": -50.0, "y": 0.0, "state": 0, "stocks": 4, "ground": 1, "hitstun": 0, "facing": 1},
+                {"id": 2, "x": 50.0, "y": 0.0, "state": 5, "stocks": 4, "ground": 1, "hitstun": 0, "facing": 0},
+            ],
+        },
+        {
+            "frame": 2,
+            "chars": [
+                {"id": 1, "x": -50.0, "y": 0.0, "state": 1, "stocks": 4, "ground": 1, "hitstun": 0, "facing": 1},
+                {"id": 2, "x": 50.0, "y": 0.0, "state": 14, "stocks": 4, "ground": 1, "hitstun": 0, "facing": 0},
+            ],
+        },
+        {
+            "frame": 3,
+            "chars": [
+                {"id": 1, "x": -50.0, "y": 0.0, "state": 10, "stocks": 4, "ground": 1, "hitstun": 0, "facing": 1},
+                {"id": 2, "x": 50.0, "y": 0.0, "state": 20, "stocks": 4, "ground": 0, "hitstun": 1, "facing": 0},
+            ],
+        },
+    ]
+    episode = Episode(frames, header["matchSettings"])
+    verify_hayven_episode(episode, rec_path)
+
+    p2_saved = bc.saved_controls(decoded, 1, rec_path)
+    eng, vanilla = bc.canonicalize_hayven_controls(p2_saved, frames, 2)
+    # Tick 1: grounded TILT_STICK + C_UP -> engine sees C_UP, vanilla label translates to UP | ATTACK.
+    assert eng[0] == (AUTO_DASH | C_UP)
+    assert vanilla[0] == (AUTO_DASH | UP | ATTACK)
+    # Tick 2: S_ATTACK + DOWN -> C_DOWN smash in both engine and vanilla labels.
+    assert eng[1] == (AUTO_DASH | DOWN | C_DOWN)
+    assert vanilla[1] == (AUTO_DASH | DOWN | C_DOWN)
+    # Tick 3: C_ALT_RIGHT during hitstun -> C_RIGHT.
+    assert eng[2] == (AUTO_DASH | C_RIGHT)
+    assert vanilla[2] == (AUTO_DASH | C_RIGHT)
+
+    # Also verify draculascastle & rainbowroute ledges + mirroring work cleanly.
+    for stage_id in ("draculascastle", "rainbowroute"):
+        fake_pairs = (
+            torch.zeros((5, len(bc.STATE_FEATURES)), dtype=torch.float32),
+            torch.zeros((5, len(bc.BITS)), dtype=torch.float32),
+            np.zeros((5, len(bc.BITS)), dtype=bool),
+            stage_id,
+        )
+        assert bc.ledge_features(fake_pairs[0], stage_id).shape == (5, 8)
+        mirrored = bc.mirror_replay(fake_pairs)
+        assert mirrored[3] == stage_id
+
+
+def test_init_from_and_lr_finetune_with_vocab_expansion(tmp_path):
+    base_cp = tmp_path / "base.pt"
+    ft_cp = tmp_path / "finetuned.pt"
+    x = torch.zeros(24, bc.OBS_DIM)
+    y = torch.zeros(24, len(bc.BITS))
+    p1 = (x, y, y.bool().numpy(), "battlefield")
+    p2 = (x, y, y.bool().numpy(), "draculascastle")
+    bc.train_gru(
+        [p1],
+        p1,
+        ["train1.ssfrec"],
+        "hold1.ssfrec",
+        base_cp,
+        1,
+        opponents=["kirby"],
+        tx_like=True,
+        hidden_size=32,
+        layers=1,
+        lr=0.0005,
+        primary_fighter="peach",
+        validation_match=("peach", "kirby"),
+    )
+    bc.train_gru(
+        [p2],
+        p2,
+        ["train2.ssfrec"],
+        "hold2.ssfrec",
+        ft_cp,
+        1,
+        opponents=["tails"],
+        tx_like=True,
+        hidden_size=32,
+        layers=1,
+        init_from=base_cp,
+        lr=0.0001,
+        primary_fighter="peach",
+        validation_match=("peach", "tails"),
+    )
+    ft_saved = torch.load(ft_cp, weights_only=True)
+    assert ft_saved["match_vocab"]["stages"] == ["battlefield", "draculascastle"]
+    assert ft_saved["match_vocab"]["opponents"] == ["kirby", "tails"]
+    assert ft_saved["fighters"] == ["peach"]

@@ -24,9 +24,10 @@ From the repository root, run:
 ```sh
 bash tools/rl/scripts/build_research_swf.sh
 bash tools/rl/scripts/build_research_swf.sh --1312 "/path/to/SSF2.app/Contents/Resources"
+bash tools/rl/scripts/build_research_swf.sh --hayven "/path/to/Project Hayven"
 ```
 
-The default build patches the 1.4.0.1 SWF and deploys it with `config/autostart.json` to `.macos/payload/`. Passing `--1312` instruments a standalone 1.3.1.2 macOS `Resources` directory into `.macos/payloads/1.3.1.2/` (defaulting to `$SSF2_1312_HOME` when set). Research builds mute Flash master audio (`SoundMixer`) at startup.
+The default build patches the 1.4.0.1 SWF and deploys it with `config/autostart.json` to `.macos/payload/`. Passing `--1312` instruments a standalone 1.3.1.2 macOS `Resources` directory into `.macos/payloads/1.3.1.2/` (defaulting to `$SSF2_1312_HOME` when set). Passing `--hayven` instruments a Project Hayven Beta 1.6 directory into `.macos/payloads/hayven-1.6/` (defaulting to `$SSF2_HAYVEN_HOME` or the local Whisky bottle install) so Hayven `formatVersion = 2` replays run natively under macOS `adl -nodebug` without Wine. Research builds mute Flash master audio (`SoundMixer`) at startup.
 
 ## Diagnostics
 
@@ -251,7 +252,12 @@ For recurrent training, `--amp` enables CUDA mixed precision (PyTorch 2.3+).
 epoch always runs validation. `--save-latest` writes a separate resumable
 snapshot each epoch. To continue, use `--resume model.latest.pt` with the
 same inputs, architecture, batch size and AMP setting, increasing `--gru-epochs`
-to the desired total. In Colab set `resume = True` and reuse the run name.
+to the desired total. To fine-tune a pretrained `.pt` or `.best.pt` checkpoint on
+a new replay split (for example pretraining on `1.3.1.2` and fine-tuning on
+`1.4.0.1` + `hayven-1.6`), pass `--init-from base.best.pt --lr 1e-4` (automatically
+merging `--match-context` vocabularies when new stages or opponents appear).
+Pass `--player-name TAG` to restrict demonstrations to specific in-file player
+tags (case-insensitive). In Colab set `resume = True` and reuse the run name.
 
 With the `rl` extra installed and the research build available, pass two
 different Marth vs. Lloyd replays from the same stage. The first is for

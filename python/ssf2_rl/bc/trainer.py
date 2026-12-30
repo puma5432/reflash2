@@ -89,6 +89,8 @@ def train_gru(
     amp: bool = False,
     eval_every: int = 1,
     resume: Path | None = None,
+    init_from: Path | None = None,
+    lr: float = 0.0003,
     save_latest: bool = False,
     replay_hashes: tuple[str, ...] = (),
     fighters: list[str] | None = None,
@@ -96,6 +98,17 @@ def train_gru(
     validation_match: tuple[str, str] = ("marth", "lloyd"),
     observation_mask: list[int] | None = None,
 ) -> None:
+    if lr <= 0 or not np.isfinite(lr):
+        raise ValueError("Learning rate must be finite and positive")
+    if resume is not None and init_from is not None:
+        raise ValueError("--resume and --init-from are mutually exclusive")
+    init_payload = (
+        torch.load(init_from, map_location="cpu", weights_only=True)
+        if init_from is not None
+        else None
+    )
+    if init_payload is not None and "weights" not in init_payload:
+        raise ValueError(f"{init_from}: expected a saved BC checkpoint with 'weights'")
     architecture = "tx_like" if tx_like else "gru"
     autoregressive = autoregressive or residual_head or lstm_head
     original_count = len(training)
@@ -112,11 +125,19 @@ def train_gru(
             fighters = fighters + [fighters[i] for i in extra]
         print(f"Mirrored {len(extra)} of {original_count} training replays")
     vocab = contexts = val_context = None
+    old_vocab = init_payload.get("match_vocab") if init_payload is not None else None
     if opponents is not None:
         matches = [(pairs[3], opp) for pairs, opp in zip(training, opponents, strict=True)]
         vocab = match_vocab(matches)
         if fighters is not None:
             vocab["fighters"] = sorted(set(fighters))
+        if isinstance(old_vocab, dict):
+            vocab["stages"] = sorted(set(old_vocab.get("stages", [])) | set(vocab["stages"]))
+            vocab["opponents"] = sorted(set(old_vocab.get("opponents", [])) | set(vocab["opponents"]))
+            if "fighters" in old_vocab or "fighters" in vocab:
+                vocab["fighters"] = sorted(
+                    set(old_vocab.get("fighters", [])) | set(vocab.get("fighters", []))
+                )
         contexts = [
             match_features(vocab, *match, fighters[i] if fighters else primary_fighter)
             for i, match in enumerate(matches)
@@ -178,7 +199,39 @@ def train_gru(
         obs_dim=obs_dim,
     )
     model.to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.0003)
+    if init_payload is not None:
+        init_weights = dict(init_payload["weights"])
+        first_key = "tx.encoder.weight" if tx_like else "gru.weight_ih_l0"
+        target_w = model.state_dict()[first_key]
+        if (
+            first_key in init_weights
+            and init_weights[first_key].shape != target_w.shape
+            and isinstance(old_vocab, dict)
+            and vocab is not None
+        ):
+            old_w = init_weights[first_key]
+            base_cols = model.previous_start + model.input_bits_count
+            old_keys = (
+                [("s", s) for s in old_vocab.get("stages", [])]
+                + [("o", c) for c in old_vocab.get("opponents", [])]
+                + [("f", c) for c in old_vocab.get("fighters", [])]
+            )
+            new_keys = (
+                [("s", s) for s in vocab.get("stages", [])]
+                + [("o", c) for c in vocab.get("opponents", [])]
+                + [("f", c) for c in vocab.get("fighters", [])]
+            )
+            if old_w.shape[1] == base_cols + len(old_keys) and target_w.shape[1] == base_cols + len(new_keys):
+                adapted = torch.zeros_like(target_w, device=old_w.device)
+                adapted[:, :base_cols] = old_w[:, :base_cols]
+                old_index = {key: idx for idx, key in enumerate(old_keys)}
+                for new_idx, key in enumerate(new_keys):
+                    if key in old_index:
+                        adapted[:, base_cols + new_idx] = old_w[:, base_cols + old_index[key]]
+                init_weights[first_key] = adapted
+        model.load_state_dict(init_weights)
+        print(f"Initialized weights from {init_from}")
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     scaler = torch.amp.GradScaler("cuda") if amp else None
     loss_fn = nn.BCEWithLogitsLoss()
     count = int(valid.sum())
@@ -263,6 +316,8 @@ def train_gru(
         vocab=vocab,
         motions=motion_vocab,
     )
+    if lr != 0.0003:
+        signature["lr"] = lr
     if fighters is not None or observation_mask is not None or primary_fighter != "marth":
         signature.update(
             fighters=fighters,

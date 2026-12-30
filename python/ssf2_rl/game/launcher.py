@@ -39,10 +39,22 @@ def descriptor_version(app_xml: Path) -> Optional[str]:
     major, minor, build, rev_hi, rev_lo = match.groups()
     return f"{int(major)}.{int(minor)}.{int(build)}.{int(rev_hi + rev_lo)}"
 
+def payload_version(payload_dir: Path) -> Optional[str]:
+    """Resolve the logical game_version of a staged AIR payload directory."""
+    marker = payload_dir / "payload_version.txt"
+    try:
+        if marker.is_file():
+            value = marker.read_text(encoding="utf-8").strip()
+            if value:
+                return value
+    except OSError:
+        pass
+    return descriptor_version(payload_dir / "META-INF" / "AIR" / "application.xml")
+
 def has_payload(game_version: str) -> bool:
     """Return True when an instrumented AIR payload is staged for ``game_version``."""
     for candidate in (_REPO_ROOT / ".macos" / "payloads" / game_version, _REPO_ROOT / ".macos" / "payload"):
-        if descriptor_version(candidate / "META-INF" / "AIR" / "application.xml") == game_version:
+        if payload_version(candidate) == game_version:
             return True
     return False
 
@@ -64,12 +76,12 @@ def _resolve_air_sdk(air_sdk_home: Optional[str]) -> Path:
 def _resolve_payload(game_version: Optional[str] = None) -> Path:
     if game_version is not None:
         versioned = _REPO_ROOT / ".macos" / "payloads" / game_version
-        if descriptor_version(versioned / "META-INF" / "AIR" / "application.xml") == game_version:
+        if payload_version(versioned) == game_version and (versioned / "SSF2.swf").exists():
             return versioned
     payload = _REPO_ROOT / ".macos" / "payload"
     app_xml = payload / "META-INF" / "AIR" / "application.xml"
     if app_xml.exists():
-        if game_version is None or descriptor_version(app_xml) == game_version:
+        if game_version is None or payload_version(payload) == game_version:
             return payload
     elif game_version is None or descriptor_version(_REPO_ROOT / "build" / "META-INF" / "AIR" / "application.xml") == game_version:
         prep = _REPO_ROOT / "tools" / "macos" / "prepare_macos_launch_payload.sh"
@@ -78,9 +90,13 @@ def _resolve_payload(game_version: Optional[str] = None) -> Path:
         proc = subprocess.run(["bash", str(prep)], cwd=_REPO_ROOT, capture_output=True, text=True)
         if proc.returncode or not app_xml.exists():
             raise LaunchError(f"Payload preparation failed (exit {proc.returncode}).\n{(proc.stderr or proc.stdout or '').strip()[-2000:]}")
-        if game_version is None or descriptor_version(app_xml) == game_version:
+        if game_version is None or payload_version(payload) == game_version:
             return payload
-    hint = " Run `bash tools/rl/scripts/build_research_swf.sh --1312 <Resources>` first." if game_version == "1.3.1.2" else ""
+    hint = ""
+    if game_version == "1.3.1.2":
+        hint = " Run `bash tools/rl/scripts/build_research_swf.sh --1312 <Resources>` first."
+    elif game_version == "hayven-1.6":
+        hint = " Run `bash tools/rl/scripts/build_research_swf.sh --hayven <ProjectHayvenDir>` first."
     raise LaunchError(f"No instrumented SSF2 {game_version} payload found at {_REPO_ROOT / '.macos' / 'payloads' / str(game_version)}.{hint}")
 
 def _write_descriptor(source: Path, destination: Path, *, app_id: Optional[str] = None, visible: Optional[bool] = None) -> Path:
@@ -135,7 +151,7 @@ def ensure_game_running(host: str = "127.0.0.1", port: int = DEFAULT_PORT, timeo
             return True
         sdk, payload = _resolve_air_sdk(air_sdk_home), _resolve_payload(game_version)
         app_xml = payload / "META-INF" / "AIR" / "application.xml"
-        resolved_version = descriptor_version(app_xml) or game_version
+        resolved_version = payload_version(payload) or game_version
         if visible is not None or port != DEFAULT_PORT:
             if port not in _PORT_APP_IDS:
                 raise LaunchError(f"Unsupported SSF2 bridge port {port}; expected one of {sorted(_PORT_APP_IDS)}")
@@ -153,7 +169,7 @@ def ensure_game_running(host: str = "127.0.0.1", port: int = DEFAULT_PORT, timeo
             label = f"SSF2 {resolved_version}" if resolved_version else "SSF2"
             print(f"[ssf2_rl] Launching {label} via {sdk / 'bin' / 'adl'} (log: {_log_path}) ...")
         with open(_log_path, "ab") as log:
-            _spawned = subprocess.Popen([str(sdk / "bin" / "adl"), str(app_xml), str(payload)], cwd=payload, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            _spawned = subprocess.Popen([str(sdk / "bin" / "adl"), "-nodebug", str(app_xml), str(payload)], cwd=payload, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         _spawned_version = resolved_version
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -183,7 +199,7 @@ def launch_worker(port: int, *, game_version: Optional[str] = None, visible: boo
             visible=visible,
         )
         with open(log_path, "ab") as log:
-            proc = subprocess.Popen([str(sdk / "bin" / "adl"), str(app_xml), str(payload)], cwd=payload, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            proc = subprocess.Popen([str(sdk / "bin" / "adl"), "-nodebug", str(app_xml), str(payload)], cwd=payload, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             deadline = time.monotonic() + timeout
             while not port_open("127.0.0.1", port):

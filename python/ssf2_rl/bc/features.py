@@ -11,9 +11,39 @@ import numpy as np
 import torch
 
 from ..data.replay import SSFRec
+from ..data.ssfrec import verify_hayven_episode
 from ..env.gym_env import SSF2Env
-from ..game.controls import ALL_BITS, JUMP, JUMP2, JUMP3, SHIELD, SHIELD2, START, bit_name_map
+from ..game.controls import (
+    ALL_BITS,
+    ATTACK,
+    C_DOWN,
+    C_LEFT,
+    C_RIGHT,
+    C_UP,
+    DOWN,
+    JUMP,
+    JUMP2,
+    JUMP3,
+    LEFT,
+    RIGHT,
+    SHIELD,
+    SHIELD2,
+    START,
+    UP,
+    bit_name_map,
+)
 from ..policy.observation import OBS_DIM as LEGACY_OBS_DIM, build_obs, chars_by_id, obs_feature_names, pick_chars
+
+TILT_STICK_BIT = 1 << 22
+S_ATTACK_BIT = 1 << 23
+C_FIRM_BIT = 1 << 24
+C_ALT_RIGHT_BIT = 1 << 25
+C_ALT_LEFT_BIT = 1 << 26
+C_ALT_DOWN_BIT = 1 << 27
+C_ALT_UP_BIT = 1 << 28
+C_ALT_MASK = C_ALT_RIGHT_BIT | C_ALT_LEFT_BIT | C_ALT_DOWN_BIT | C_ALT_UP_BIT
+HAYVEN_EXTRA_BITS = TILT_STICK_BIT | S_ATTACK_BIT | C_FIRM_BIT | C_ALT_MASK
+ALLOWED_SAVED_BITS = ALL_BITS | HAYVEN_EXTRA_BITS
 
 BIT_NAMES = bit_name_map()
 SETTING_NAMES = frozenset({"TAP_JUMP", "AUTO_DASH", "DT_DASH"})
@@ -110,6 +140,8 @@ LEDGES = {
     "smashville": (-16.95, 466.25, 156.575),
     "towerofsalvation": (-17.1, 495.9, 175.9),
     "warioware": (37.5, 425.5, 191.1),
+    "draculascastle": (-277.75, 277.8, 0.15),
+    "rainbowroute": (-15.6, 505.6, 233.95),
 }
 MIRROR_STAGES = {
     "battlefield",
@@ -121,6 +153,8 @@ MIRROR_STAGES = {
     "yoshisstory",
     "smashville",
     "warioware",
+    "draculascastle",
+    "rainbowroute",
 }
 
 
@@ -301,14 +335,20 @@ def fighter_matches(
     replay: SSFRec,
     path: Path,
     fighters: tuple[str, ...] = ("marth",),
+    *,
+    player_names: tuple[str, ...] = (),
 ) -> list[tuple[int, str, str]]:
     active = [(i, p) for i, p in enumerate(replay.player_settings) if p.exist and p.character]
     allowed = None if "all" in fighters else {f.lower() for f in fighters}
+    allowed_names = {n.strip().lower() for n in player_names if n.strip()}
     humans = [
         (i, p.character)
         for i, p in active
-        if p.human and p.character and p.character != "random"
+        if p.human
+        and p.character
+        and p.character != "random"
         and (allowed is None or p.character in allowed)
+        and (not allowed_names or (p.name or "").strip().lower() in allowed_names)
     ]
     if len(active) != 2 or not humans:
         target_label = (
@@ -318,6 +358,8 @@ def fighter_matches(
             if len(fighters) == 1
             else f"human in {sorted(allowed)}"
         )
+        if allowed_names:
+            target_label += f" matching player {sorted(allowed_names)}"
         raise ValueError(f"{path.name}: expected two players with at least one {target_label}")
     matches = []
     for slot, fighter in humans:
@@ -335,9 +377,94 @@ def marth_match(replay: SSFRec, path: Path) -> list[tuple[int, str]]:
 def saved_controls(replay: SSFRec, slot: int, path: Path) -> np.ndarray:
     stream = np.asarray(replay.controls_for_player(slot), dtype=np.int64)
     saved = np.repeat(stream[::2], stream[1::2]) if replay.optimized else stream
-    if len(saved) != replay.frame_count or len(saved) < 3 or np.any(saved & ~ALL_BITS):
+    if len(saved) != replay.frame_count or len(saved) < 3 or np.any(saved & ~ALLOWED_SAVED_BITS):
         raise ValueError(f"{path.name}: invalid saved input stream")
     return saved
+
+
+def latch_controller_settings(saved: np.ndarray, *, hayven: bool = False) -> tuple[np.ndarray, bool]:
+    setting_mask = int(SETTING_BITS.sum()) | TILT_STICK_BIT
+    profiles = np.unique(saved & setting_mask)
+    if len(profiles) == 1:
+        return saved, True
+    if not hayven or np.count_nonzero(profiles) > 1:
+        return saved, False
+    latched = saved.copy()
+    latched |= int(profiles.max()) & int(SETTING_BITS.sum())
+    return latched, True
+
+
+def canonicalize_hayven_controls(
+    saved: np.ndarray,
+    frames: list[dict],
+    player_id: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(engine_held_22bit, vanilla_label_22bit)`` for a saved input stream.
+
+    Replicates Hayven ``Character.updateControlsBuffer`` and ``rb_cStickFrame``:
+    - ``C_ALT_*`` folds into ``C_*`` during hitstun and is cleared otherwise.
+    - ``S_ATTACK`` synthesizes ``C_*`` from held direction / facing.
+    - When ``TILT_STICK`` is set without ``S_ATTACK`` on grounded non-hitstun
+      frames, ``C_UP/DOWN/LEFT/RIGHT`` translates to ``direction | ATTACK`` so
+      labels share unified 18-bit vanilla SSF2 semantics.
+    """
+    is_hayven = bool(np.any(saved & HAYVEN_EXTRA_BITS))
+    latched, _ = latch_controller_settings(saved, hayven=is_hayven)
+    if not np.any(saved & (C_ALT_MASK | S_ATTACK_BIT | TILT_STICK_BIT)):
+        masked = latched & ALL_BITS
+        return masked, masked
+
+    engine_held = (latched & ALL_BITS).copy()
+    vanilla_labels = engine_held.copy()
+    for idx, row in enumerate(frames):
+        raw_mask = int(saved[idx])
+        if (raw_mask & (C_ALT_MASK | S_ATTACK_BIT | TILT_STICK_BIT)) == 0:
+            continue
+        me = next((c for c in row.get("chars", ()) if c.get("id") == player_id), None)
+        hitstun = bool(me and me.get("hitstun"))
+        grounded = bool(me and me.get("ground"))
+        facing_right = bool(me.get("facing", 1)) if me is not None else True
+
+        eng = int(engine_held[idx])
+        if (raw_mask & C_ALT_MASK) and hitstun:
+            if raw_mask & C_ALT_RIGHT_BIT:
+                eng |= C_RIGHT
+            if raw_mask & C_ALT_LEFT_BIT:
+                eng |= C_LEFT
+            if raw_mask & C_ALT_DOWN_BIT:
+                eng |= C_DOWN
+            if raw_mask & C_ALT_UP_BIT:
+                eng |= C_UP
+        if raw_mask & S_ATTACK_BIT:
+            if eng & UP:
+                eng |= C_UP
+            elif eng & DOWN:
+                eng |= C_DOWN
+            elif eng & LEFT:
+                eng |= C_LEFT
+            elif eng & RIGHT:
+                eng |= C_RIGHT
+            elif facing_right:
+                eng |= C_RIGHT
+            else:
+                eng |= C_LEFT
+        engine_held[idx] = eng
+
+        lbl = eng
+        if (raw_mask & TILT_STICK_BIT) and not (raw_mask & S_ATTACK_BIT) and grounded and not hitstun:
+            c_mask = lbl & (C_UP | C_DOWN | C_LEFT | C_RIGHT)
+            if c_mask:
+                lbl &= ~(C_UP | C_DOWN | C_LEFT | C_RIGHT)
+                if c_mask & C_UP:
+                    lbl |= UP | ATTACK
+                if c_mask & C_DOWN:
+                    lbl |= DOWN | ATTACK
+                if c_mask & C_LEFT:
+                    lbl |= LEFT | ATTACK
+                if c_mask & C_RIGHT:
+                    lbl |= RIGHT | ATTACK
+        vanilla_labels[idx] = lbl
+    return engine_held, vanilla_labels
 
 
 def valid_saved_stream(replay: SSFRec, slot: int, *, fixed_settings: bool = False) -> bool:
@@ -345,13 +472,14 @@ def valid_saved_stream(replay: SSFRec, slot: int, *, fixed_settings: bool = Fals
         saved = saved_controls(replay, slot, Path("replay.ssfrec"))
     except ValueError:
         return False
-    changes = np.flatnonzero((saved[1:-1] != saved[:-2]) | (saved[1:-1] != saved[2:])) + 1
+    is_hayven = getattr(replay, "version", None) == "hayven-1.6" or bool(np.any(saved & HAYVEN_EXTRA_BITS))
+    latched, constant_profile = latch_controller_settings(saved, hayven=is_hayven)
+    gameplay = latched & ALL_BITS
+    changes = np.flatnonzero((gameplay[1:-1] != gameplay[:-2]) | (gameplay[1:-1] != gameplay[2:])) + 1
     if not changes.size:
         return False
-    if fixed_settings:
-        settings = encode_inputs(saved)[:, ~GAMEPLAY_COLUMNS]
-        if not (settings == settings[0]).all():
-            return False
+    if fixed_settings and not constant_profile:
+        return False
     return True
 
 
@@ -391,10 +519,18 @@ def extract_pairs(
         obs = np.concatenate((obs, np.asarray(rows, dtype=np.float32)), axis=1)
     if not np.isfinite(obs).all():
         raise ValueError(f"{path.name}: non-finite observations")
-    changes = np.flatnonzero((saved[1:-1] != saved[:-2]) | (saved[1:-1] != saved[2:])) + 1
+    is_hayven = getattr(replay, "version", None) == "hayven-1.6" or bool(np.any(saved & HAYVEN_EXTRA_BITS))
+    engine_saved, label_saved = canonicalize_hayven_controls(saved, episode.frames, slot + 1)
+    if is_hayven:
+        # Latch countdown 0-setting ticks for Hayven replays even when C_FIRM was constant.
+        label_saved, _ = latch_controller_settings(label_saved, hayven=True)
+    captured_22 = captured & ALL_BITS
+    changes = np.flatnonzero(
+        (engine_saved[1:-1] != engine_saved[:-2]) | (engine_saved[1:-1] != engine_saved[2:])
+    ) + 1
     if not changes.size:
         raise ValueError(f"{path.name}: no action transitions to verify alignment")
-    scores = [np.mean(captured[changes] == saved[changes + lag]) for lag in (-1, 0, 1)]
+    scores = [np.mean(captured_22[changes] == engine_saved[changes + lag]) for lag in (-1, 0, 1)]
     if scores[1] <= max(scores[0], scores[2], 0.5):
         raise ValueError(f"{path.name}: expected same-tick capture alignment, got {scores}")
     stage = replay.match_settings.stage
@@ -402,7 +538,7 @@ def extract_pairs(
         raise ValueError(f"{path.name}: no stage in replay")
     print(f"{path.name} P{slot + 1}: {len(saved) - 1:,} pairs; "
           f"{scores[1]:.1%} same-tick agreement near input changes")
-    labels = encode_inputs(saved)
+    labels = encode_inputs(label_saved)
     return features(obs[:-1]), torch.from_numpy(labels[1:].astype(np.float32)), labels[:-1], stage
 
 
@@ -415,13 +551,16 @@ def collect(
     unclipped: bool = False,
     motion: list[str] | None = None,
     fighters: tuple[str, ...] = ("marth",),
+    player_names: tuple[str, ...] = (),
 ) -> ReplayPairs:
     replay = SSFRec.from_path(path)
-    if slot not in [index for index, _, _ in fighter_matches(replay, path, fighters)]:
+    if slot not in [index for index, _, _ in fighter_matches(replay, path, fighters, player_names=player_names)]:
         raise ValueError(f"{path.name}: player {slot + 1} is not an eligible human {fighters}")
     saved_controls(replay, slot, path)
     timeout = max(60.0, replay.frame_count / 150.0)
     episode = env.replay_ssfrec(str(path), speed="fast", timeout=timeout)
+    if getattr(replay, "version", None) == "hayven-1.6":
+        verify_hayven_episode(episode, path)
     return extract_pairs(
         episode,
         replay,

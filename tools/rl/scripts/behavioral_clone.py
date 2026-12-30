@@ -29,20 +29,25 @@ from ssf2_rl import (
     has_payload,
     launch_worker,
     stop_game,
+    verify_hayven_episode,
 )
 from ssf2_rl.bc import (
+    ALLOWED_SAVED_BITS,
     BITS,
     BIT_NAMES,
     ButtonDependencies,
     CACHE_VERSION,
     CLOCK_COLUMNS,
     COMBAT_PROJ_FEATURES,
+    C_ALT_MASK,
+    C_FIRM_BIT,
     ConditionedButtons,
     EMBED_DIM,
     FEATURE_NAMES,
     GAMEPLAY_COLUMNS,
     GAME_BITS,
     GRUPolicy,
+    HAYVEN_EXTRA_BITS,
     LABEL_MASKS,
     LEDGES,
     LEGACY_19_BITS,
@@ -63,6 +68,8 @@ from ssf2_rl.bc import (
     SETTING_NAMES,
     STATE_COUNT,
     STATE_FEATURES,
+    S_ATTACK_BIT,
+    TILT_STICK_BIT,
     TransformerLike,
     TransformerLikeBlock,
     _load_player,
@@ -70,6 +77,7 @@ from ssf2_rl.bc import (
     bc_observation,
     build_obs,
     button_order,
+    canonicalize_hayven_controls,
     checkpoint_fighters,
     choose,
     collect,
@@ -82,6 +90,7 @@ from ssf2_rl.bc import (
     fighter_matches,
     fit,
     holdout_metrics,
+    latch_controller_settings,
     ledge_features,
     legacy_state_observation,
     load_capture,
@@ -133,10 +142,11 @@ def _match_replay(
     replay: SSFRec,
     path: Path,
     fighters: tuple[str, ...],
+    player_names: tuple[str, ...] = (),
 ) -> list[tuple[int, str, str]]:
-    if fighters == ("marth",):
+    if fighters == ("marth",) and not player_names:
         return [(slot, "marth", opponent) for slot, opponent in marth_match(replay, path)]
-    return fighter_matches(replay, path, fighters)
+    return fighter_matches(replay, path, fighters, player_names=player_names)
 
 
 def _cache_paths(
@@ -182,6 +192,7 @@ def _capture_file_group(
     embed_moves: bool,
     unclipped: bool,
     fighters: tuple[str, ...],
+    player_names: tuple[str, ...] = (),
 ) -> list[tuple[_CaptureSpec, ReplayPairs, list[str] | None]]:
     first = group[0]
     if len(group) > 1 and collect is _DEFAULT_COLLECT:
@@ -189,6 +200,7 @@ def _capture_file_group(
             saved_controls(spec.replay, spec.slot, spec.path)
         timeout = max(60.0, first.replay.frame_count / 150.0)
         episode = env.replay_ssfrec(str(first.path), speed="fast", timeout=timeout)
+        verify_hayven_episode(episode, first.path)
         results = []
         for spec in group:
             motion: list[str] | None = [] if embed_moves else None
@@ -208,7 +220,12 @@ def _capture_file_group(
     results = []
     for spec in group:
         motion = [] if embed_moves else None
-        extra_kw = {"fighters": fighters} if collect is _DEFAULT_COLLECT and fighters != ("marth",) else {}
+        extra_kw: dict = {}
+        if collect is _DEFAULT_COLLECT:
+            if fighters != ("marth",):
+                extra_kw["fighters"] = fighters
+            if player_names:
+                extra_kw["player_names"] = player_names
         pairs = collect(
             env,
             spec.path,
@@ -254,15 +271,30 @@ def train(
     amp: bool = False,
     eval_every: int = 1,
     resume: Path | None = None,
+    init_from: Path | None = None,
+    lr: float | None = None,
     save_latest: bool = False,
     capture_only: bool = False,
     colab_zip: bool = False,
     versions: tuple[str, ...] = (),
     capture_workers: int = 1,
     fighters: tuple[str, ...] = ("marth",),
+    player_names: tuple[str, ...] = (),
 ) -> None:
     fighters = tuple(dict.fromkeys(f.lower() for f in (fighters or ("marth",))))
+    player_names = tuple(
+        dict.fromkeys(
+            part.strip().lower()
+            for raw in player_names
+            for part in raw.split(",")
+            if part.strip()
+        )
+    )
     multi_fighter = len(fighters) > 1 or "all" in fighters
+    if lr is not None and (not np.isfinite(lr) or lr <= 0):
+        raise ValueError("Learning rate must be finite and positive")
+    if resume is not None and init_from is not None:
+        raise ValueError("--resume and --init-from are mutually exclusive")
     if colab_zip:
         if checkpoint.suffix != ".zip" or checkpoint.exists():
             raise ValueError("Supply a new .zip output path for --colab-zip")
@@ -270,13 +302,13 @@ def train(
     if threads < 1 or eval_every < 1 or not 1 <= capture_workers <= len(WORKER_PORTS) or (batch_size is not None and batch_size < 1):
         raise ValueError(f"Threads, evaluation interval and batch size must be positive; capture_workers must be 1..{len(WORKER_PORTS)}")
     if capture_only:
-        if cache_dir is None or cache_only or resume is not None:
-            raise ValueError("--capture-only requires --cache-dir without --cache-only or --resume")
+        if cache_dir is None or cache_only or resume is not None or init_from is not None:
+            raise ValueError("--capture-only requires --cache-dir without --cache-only, --resume, or --init-from")
         gru_epochs = 1  # Allow recurrent feature flags during capture.
     if multi_fighter and (gru_epochs is None or not match_context):
         raise ValueError("Multi-fighter training requires --gru-epochs and --match-context")
-    if gru_epochs is None and (amp or resume is not None or save_latest or eval_every != 1):
-        raise ValueError("AMP, resume, latest snapshots and evaluation intervals require --gru-epochs")
+    if gru_epochs is None and (amp or resume is not None or init_from is not None or save_latest or eval_every != 1):
+        raise ValueError("AMP, resume, init-from, latest snapshots and evaluation intervals require --gru-epochs")
     backend = training_device("cpu" if capture_only else device)
     if amp and (backend.type != "cuda" or not hasattr(torch.amp, "GradScaler")):
         raise ValueError("--amp requires CUDA and PyTorch 2.3+")
@@ -318,8 +350,8 @@ def train(
     holdout_replay = SSFRec.from_path(test_path)
     if geometry and holdout_replay.match_settings.stage not in LEDGES:
         raise ValueError(f"{test_path.name}: no measured ledges for {holdout_replay.match_settings.stage}")
-    holdout_matches = _match_replay(holdout_replay, test_path, fighters)
-    if fighters == ("marth",):
+    holdout_matches = _match_replay(holdout_replay, test_path, fighters, player_names)
+    if fighters == ("marth",) and not mixed_opponents and not player_names:
         for _, _, opponent in holdout_matches:
             if opponent != "lloyd":
                 raise ValueError("Held-out evaluation requires a Marth–Lloyd replay")
@@ -374,7 +406,7 @@ def train(
                     skipped["version_filter"] += 1
                     continue
                 try:
-                    matches = _match_replay(replay, candidate, fighters)
+                    matches = _match_replay(replay, candidate, fighters, player_names)
                 except ValueError:
                     skipped["non_target_or_multiplayer"] += 1
                     continue
@@ -445,7 +477,7 @@ def train(
                 raise ValueError(f"{entry.name}: replay version {replay_version} not in {sorted(allowed_versions)}")
             if geometry and replay.match_settings.stage not in LEDGES:
                 raise ValueError(f"{entry.name}: no measured ledges for {replay.match_settings.stage}")
-            matches = _match_replay(replay, entry, fighters)
+            matches = _match_replay(replay, entry, fighters, player_names)
             for slot, fighter, opponent in matches:
                 if not mixed_opponents and opponent != holdout_opponent:
                     raise ValueError(f"{entry.name}: use --mixed-opponents to train against other characters")
@@ -521,6 +553,7 @@ def train(
                                 embed_moves=embed_moves,
                                 unclipped=unclipped,
                                 fighters=fighters,
+                                player_names=player_names,
                             ):
                                 fresh_captures[(spec.digest, spec.slot)] = (pairs, motion)
                         except BridgeError:
@@ -542,6 +575,7 @@ def train(
                                     embed_moves=embed_moves,
                                     unclipped=unclipped,
                                     fighters=fighters,
+                                    player_names=player_names,
                                 ):
                                     fresh_captures[(spec.digest, spec.slot)] = (pairs, motion)
                             except (ValueError, BridgeError, LaunchError) as retry_exc:
@@ -593,6 +627,7 @@ def train(
                                     embed_moves=embed_moves,
                                     unclipped=unclipped,
                                     fighters=fighters,
+                                    player_names=player_names,
                                 ),
                                 None,
                             )
@@ -733,6 +768,8 @@ def train(
             amp=amp,
             eval_every=eval_every,
             resume=resume,
+            init_from=init_from,
+            lr=0.0003 if lr is None else lr,
             save_latest=save_latest,
             replay_hashes=replay_hashes,
             **extra_gru,
@@ -747,6 +784,7 @@ def train(
             device=backend,
             batch_size=batch_size or 256,
             fighter=fighters[0],
+            lr=0.001 if lr is None else lr,
         )
 
 
@@ -760,6 +798,7 @@ def train_collected(
     device: torch.device = torch.device("cpu"),
     batch_size: int = 256,
     fighter: str = "marth",
+    lr: float = 0.001,
 ) -> None:
     val_x, val_y, val_previous, val_stage = holdout
     first_x, first_y, _, _ = training[0]
@@ -781,7 +820,7 @@ def train_collected(
     x = torch.cat([obs for obs, _, _, _ in training])
     y = torch.cat([labels for _, labels, _, _ in training])
     print(f"Training on {len(y):,} pairs from {len(training)} sequences")
-    model = fit(x.to(device), y.to(device), epochs=80, lr=0.001, batch_size=batch_size)
+    model = fit(x.to(device), y.to(device), epochs=80, lr=lr, batch_size=batch_size)
     print(f"MLP: {OBS_DIM} -> 128 -> 128 -> {len(BITS)}; "
           f"{sum(p.numel() for p in model.parameters()):,} trainable parameters")
     with torch.inference_mode():
@@ -874,6 +913,8 @@ def main() -> None:
     training.add_argument("checkpoint", type=Path)
     training.add_argument("--fighter", dest="fighters", action="append", default=[],
                           help="target human fighter ID (default: marth; repeat or pass 'all' for multi-fighter)")
+    training.add_argument("--player-name", dest="player_names", action="append", default=[],
+                          help="restrict demonstrations to these in-file player tag(s) (case-insensitive; repeat or comma-separate)")
     training.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="auto")
     training.add_argument("--threads", type=int, default=1, help="PyTorch CPU threads")
     training.add_argument("--capture-workers", type=int, choices=range(1, len(WORKER_PORTS) + 1), default=1,
@@ -881,10 +922,12 @@ def main() -> None:
     training.add_argument("--version", dest="versions", action="append", default=[],
                           help="restrict training replays to this SSF2 version; repeat as needed")
     training.add_argument("--batch-size", type=int, help="windows (default 32) or MLP frames (256)")
+    training.add_argument("--lr", type=float, help="Adam learning rate (default 0.0003 for recurrent, 0.001 for MLP)")
     training.add_argument("--amp", action="store_true", help="CUDA mixed precision for recurrent training")
     training.add_argument("--eval-every", type=int, default=1, help="epoch interval for best/W&B evaluation")
     training.add_argument("--save-latest", action="store_true", help="write resumable .latest snapshot each epoch")
     training.add_argument("--resume", type=Path, help="continue a .latest snapshot to --gru-epochs total")
+    training.add_argument("--init-from", type=Path, help="initialize recurrent weights from a pretrained .pt/.best.pt checkpoint for fine-tuning")
     training.add_argument("--capture-only", action="store_true", help="populate cache and skip training")
     training.add_argument("--colab-zip", action="store_true", help="capture only and export to a new .zip instead of a checkpoint")
     training.add_argument("--gru-epochs", type=int, help="train a recurrent policy instead of the default MLP")
@@ -958,12 +1001,15 @@ def main() -> None:
                 amp=args.amp,
                 eval_every=args.eval_every,
                 resume=args.resume,
+                init_from=args.init_from,
+                lr=args.lr,
                 save_latest=args.save_latest,
                 capture_only=args.capture_only,
                 colab_zip=args.colab_zip,
                 versions=tuple(args.versions),
                 capture_workers=args.capture_workers,
                 fighters=tuple(args.fighters) if args.fighters else ("marth",),
+                player_names=tuple(args.player_names),
             )
         else:
             if args.max_ticks < 1:
