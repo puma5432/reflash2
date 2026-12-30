@@ -13,7 +13,7 @@ import torch
 from ..data.replay import SSFRec
 from ..env.gym_env import SSF2Env
 from ..game.controls import ALL_BITS, JUMP, JUMP2, JUMP3, SHIELD, SHIELD2, START, bit_name_map
-from ..policy.observation import OBS_DIM, build_obs, obs_feature_names, pick_chars
+from ..policy.observation import OBS_DIM as LEGACY_OBS_DIM, build_obs, chars_by_id, obs_feature_names, pick_chars
 
 BIT_NAMES = bit_name_map()
 SETTING_NAMES = frozenset({"TAP_JUMP", "AUTO_DASH", "DT_DASH"})
@@ -25,7 +25,33 @@ LABEL_MASKS = np.where(
     JUMP | JUMP2 | JUMP3,
     np.where(BITS == SHIELD, SHIELD | SHIELD2, BITS),
 )
-FEATURE_NAMES = obs_feature_names()
+LEGACY_FEATURE_NAMES = obs_feature_names()
+COMBAT_PROJ_FEATURES = [
+    "me_invincible",
+    "me_intangible",
+    "me_hitlag",
+    "me_iasa",
+    "me_jumps_left",
+    "me_holding_item",
+    "opp_invincible",
+    "opp_intangible",
+    "opp_hitlag",
+    "opp_iasa",
+    "opp_jumps_left",
+    "opp_holding_item",
+    "opp_proj_active",
+    "opp_proj_dx",
+    "opp_proj_dy",
+    "opp_proj_vx",
+    "opp_proj_vy",
+    "me_proj_active",
+    "me_proj_dx",
+    "me_proj_dy",
+    "me_proj_vx",
+    "me_proj_vy",
+]
+FEATURE_NAMES = [*LEGACY_FEATURE_NAMES, *COMBAT_PROJ_FEATURES]
+OBS_DIM = len(FEATURE_NAMES)
 CLOCK_COLUMNS = [FEATURE_NAMES.index(name) for name in ("frame", "paused")]
 GAMEPLAY_COLUMNS = np.asarray([BIT_NAMES[bit] not in SETTING_NAMES for bit in BITS])
 LEGACY_GAMEPLAY_COLUMNS = np.asarray([BIT_NAMES[bit] not in SETTING_NAMES for bit in LEGACY_19_BITS])
@@ -33,7 +59,17 @@ LEGACY_GAMEPLAY_COLUMNS = np.asarray([BIT_NAMES[bit] not in SETTING_NAMES for bi
 GAME_BITS = BITS[GAMEPLAY_COLUMNS]
 LEGACY_GAME_BITS = LEGACY_19_BITS[LEGACY_GAMEPLAY_COLUMNS]
 SETTING_BITS = BITS[~GAMEPLAY_COLUMNS]
-CACHE_VERSION = 1
+CACHE_VERSION = 2
+LEGACY_STATE_FEATURES = [*LEGACY_FEATURE_NAMES, "me_state", "opp_state"]
+LEGACY_MOVE_FEATURES = [
+    *LEGACY_STATE_FEATURES,
+    "me_animation",
+    "opp_animation",
+    "me_move",
+    "opp_move",
+    "me_frame_num",
+    "opp_frame_num",
+]
 STATE_FEATURES = [*FEATURE_NAMES, "me_state", "opp_state"]
 MOVE_FEATURES = [
     *STATE_FEATURES,
@@ -57,6 +93,10 @@ _OPP_Y = FEATURE_NAMES.index("opp_y")
 _REL_DX = FEATURE_NAMES.index("rel_dx")
 _REL_DY = FEATURE_NAMES.index("rel_dy")
 _REL_DIST = FEATURE_NAMES.index("rel_dist")
+_MIRROR_PROJ_COLS = [
+    FEATURE_NAMES.index(name)
+    for name in ("opp_proj_dx", "opp_proj_vx", "me_proj_dx", "me_proj_vx")
+]
 
 # Left and right hang X, then hang Y, measured in training replays (positive Y down).
 LEDGES = {
@@ -105,9 +145,75 @@ def action_states(frame: dict, player_id: int) -> tuple[int, int]:
     return states
 
 
-def state_observation(frame: dict, player_id: int) -> np.ndarray:
+def _combat_vec(fighter: dict) -> list[float]:
+    hitlag = min(1.0, max(0.0, float(fighter.get("hitLag", 0.0))) / 20.0)
+    max_jump = int(fighter.get("maxJump", 2))
+    jumps_left = min(1.0, max(0.0, float(max_jump - int(fighter.get("jumpCount", 0)))) / 5.0)
+    return [
+        1.0 if fighter.get("invincible") else -1.0,
+        1.0 if fighter.get("intangible") else -1.0,
+        hitlag,
+        1.0 if fighter.get("atkIASA") else -1.0,
+        jumps_left,
+        1.0 if fighter.get("holdingItem") else -1.0,
+    ]
+
+
+def _nearest_proj_vec(projs: list[dict], anchor: dict, predicate) -> list[float]:
+    ax, ay = float(anchor["x"]), float(anchor["y"])
+    best = None
+    best_d2 = float("inf")
+    for proj in projs:
+        if not predicate(proj):
+            continue
+        dx = float(proj["x"]) - ax
+        dy = float(proj["y"]) - ay
+        d2 = dx * dx + dy * dy
+        if d2 < best_d2:
+            best_d2 = d2
+            best = (dx, dy, float(proj.get("xs", 0.0)), float(proj.get("ys", 0.0)))
+    if best is None:
+        return [0.0, 0.0, 0.0, 0.0, 0.0]
+    dx, dy, xs, ys = best
+    return [
+        1.0,
+        dx / 400.0,
+        dy / 400.0,
+        max(-1.0, min(1.0, xs / 25.0)),
+        max(-1.0, min(1.0, ys / 25.0)),
+    ]
+
+
+def combat_projectile_features(frame: dict, player_id: int) -> np.ndarray:
+    chars = {c["id"]: c for c in frame.get("chars", ()) if isinstance(c, dict) and "id" in c}
+    me = chars.get(player_id)
+    opp_id = next((cid for cid in chars if cid != player_id), None)
+    opp = chars.get(opp_id) if opp_id is not None else None
+    if me is None or opp is None or "x" not in me or "x" not in opp:
+        return np.zeros((len(COMBAT_PROJ_FEATURES),), dtype=np.float32)
+    projs = frame.get("projs") or []
+    me_id = me["id"]
+    values = (
+        _combat_vec(me)
+        + _combat_vec(opp)
+        + _nearest_proj_vec(projs, me, lambda p: p.get("owner") != me_id)
+        + _nearest_proj_vec(projs, opp, lambda p: p.get("owner") == me_id)
+    )
+    return np.asarray(values, dtype=np.float32)
+
+
+def bc_observation(frame: dict, player_id: int) -> np.ndarray:
+    return np.concatenate((build_obs(frame, player_id), combat_projectile_features(frame, player_id)))
+
+
+def legacy_state_observation(frame: dict, player_id: int) -> np.ndarray:
     ids = np.asarray(action_states(frame, player_id), dtype=np.float32)
     return np.concatenate((build_obs(frame, player_id), ids))
+
+
+def state_observation(frame: dict, player_id: int) -> np.ndarray:
+    ids = np.asarray(action_states(frame, player_id), dtype=np.float32)
+    return np.concatenate((bc_observation(frame, player_id), ids))
 
 
 def unclip_relative_columns(obs: np.ndarray) -> None:
@@ -156,6 +262,8 @@ def mirror_replay(pairs: ReplayPairs) -> ReplayPairs:
     mirrored[:, dx] *= -1
     # At dx == 0 the observation builder treats the opponent as to the right.
     mirrored[x[:, dx] == 0, FEATURE_NAMES.index("facing_align")] *= -1
+    if x.shape[1] >= OBS_DIM:
+        mirrored[:, _MIRROR_PROJ_COLS] *= -1
     swaps = {"LEFT": "RIGHT", "RIGHT": "LEFT", "C_LEFT": "C_RIGHT", "C_RIGHT": "C_LEFT"}
     names = [BIT_NAMES[b] for b in BITS]
     order = [names.index(swaps.get(n, n)) for n in names]
@@ -262,7 +370,9 @@ def extract_pairs(
         raise ValueError(f"{path.name}: expected contiguous two-player ticks")
     if len(episode) != len(saved):
         raise ValueError(f"{path.name}: expected {len(saved)} ticks, captured {len(episode)}")
-    obs, captured = episode.to_bc_dataset(slot + 1)
+    base_obs, captured = episode.to_bc_dataset(slot + 1)
+    extra = np.stack([combat_projectile_features(row, slot + 1) for row in episode.frames])
+    obs = np.concatenate((base_obs, extra), axis=1)
     if unclipped:
         for vector, row in zip(obs, episode.frames, strict=True):
             unclip_positions(vector, row, slot + 1)
@@ -347,16 +457,21 @@ def load_capture(
             x, y, previous = data["x"], data["y"], data["previous"]
             stage = data["stage"].item()
             n = replay.frame_count - 1
-            width = len(STATE_FEATURES) if embed_states else OBS_DIM
             if motion is not None:
-                width = len(MOVE_FEATURES)
-            valid_widths = (len(BITS), len(LEGACY_19_BITS))
+                expected_widths = (len(MOVE_FEATURES), len(LEGACY_MOVE_FEATURES))
+            elif embed_states:
+                expected_widths = (len(STATE_FEATURES), len(LEGACY_STATE_FEATURES))
+            else:
+                expected_widths = (OBS_DIM, LEGACY_OBS_DIM)
+            valid_y_widths = (len(BITS), len(LEGACY_19_BITS))
             if (
                 n < 2
-                or x.shape != (n, width)
+                or x.ndim != 2
+                or x.shape[0] != n
+                or x.shape[1] not in expected_widths
                 or y.ndim != 2
                 or y.shape[0] != n
-                or y.shape[1] not in valid_widths
+                or y.shape[1] not in valid_y_widths
                 or previous.shape != y.shape
                 or x.dtype != np.float32
                 or y.dtype != np.float32
@@ -367,8 +482,9 @@ def load_capture(
                 or stage != replay.match_settings.stage
             ):
                 raise ValueError("unexpected shapes, values, or stage")
+            base_dim = LEGACY_OBS_DIM if x.shape[1] == expected_widths[1] else OBS_DIM
             if embed_states:
-                ids = x[:, OBS_DIM : OBS_DIM + 2]
+                ids = x[:, base_dim : base_dim + 2]
                 if not np.all((ids >= 0) & (ids < STATE_COUNT) & (ids == np.floor(ids))):
                     raise ValueError("invalid cached CState IDs")
             if motion is not None:

@@ -968,7 +968,7 @@ package com.mcleodgaming.ssf2.modapi
             _loc7_++;
          }
          _loc4_.writeByte(_loc6_);
-         _loc4_.writeByte(1); // Extended character records: animation, move and frame.
+         _loc4_.writeByte(2); // Layout 2: motion + v2 combat fields + active projectiles.
          _loc7_ = 0;
          while(_loc7_ < _loc5_.length)
          {
@@ -998,9 +998,11 @@ package com.mcleodgaming.ssf2.modapi
                _loc4_.writeFloat(_loc9_ != null ? _loc8_.getExecTime() : 0);
                _loc4_.writeInt(_loc8_.getControlBitsAPI(false));
                rlWriteMotion(_loc4_,_loc8_,_loc9_);
+               rlWriteCharExtra(_loc4_,_loc8_,_loc9_);
             }
             _loc7_++;
          }
+         rlWriteProjectiles(_loc4_);
          var _loc11_:uint = _loc4_.length - 12;
          _loc4_.position = 8;
          _loc4_.writeUnsignedInt(_loc11_);
@@ -1042,7 +1044,7 @@ package com.mcleodgaming.ssf2.modapi
             }
             _loc4_++;
          }
-         _loc1_.writeByte(_loc3_ | 128); // Extended episode records.
+         _loc1_.writeByte(_loc3_ | 64); // Layout 2 episode records.
          _loc4_ = 0;
          while(_loc4_ < _loc2_.length)
          {
@@ -1071,9 +1073,11 @@ package com.mcleodgaming.ssf2.modapi
                _loc1_.writeFloat(_loc6_ != null ? _loc5_.getExecTime() : 0);
                _loc1_.writeInt(_loc5_.getControlBitsAPI(false));
                rlWriteMotion(_loc1_,_loc5_,_loc6_);
+               rlWriteCharExtra(_loc1_,_loc5_,_loc6_);
             }
             _loc4_++;
          }
+         rlWriteProjectiles(_loc1_);
          _rlEpisodeFrameCount++;
       }
 
@@ -1083,6 +1087,114 @@ package com.mcleodgaming.ssf2.modapi
          buffer.writeUTF(fighter.CurrentFrame != null ? fighter.CurrentFrame : "");
          buffer.writeUTF(move != null ? move : "");
          buffer.writeInt(fighter.CurrentFrameNum);
+      }
+
+      private static function rlWriteCharExtra(buffer:ByteArray, fighter:Character, move:String) : void
+      {
+         buffer.writeFloat(fighter.HitLag);
+         buffer.writeByte(fighter.MaxJump & 255);
+         var extraFlags:int = 0;
+         extraFlags |= fighter.isInvincible() ? 1 : 0;
+         extraFlags |= fighter.isIntangible() ? 2 : 0;
+         extraFlags |= move != null && Boolean(fighter.AttackStateData) && (Boolean(fighter.AttackStateData.IASA) || Boolean(fighter.AttackStateData.AllowFullInterrupt)) ? 4 : 0;
+         extraFlags |= Boolean(fighter.HoldingItem) && Boolean(fighter.ItemObj) ? 8 : 0;
+         buffer.writeByte(extraFlags);
+      }
+
+      private static function rlWriteProjectiles(buffer:ByteArray) : void
+      {
+         var countPos:uint = buffer.position;
+         buffer.writeByte(0);
+         var count:int = 0;
+         var projList:* = _api.Projectiles;
+         var idx:int = 0;
+         while(idx < projList.length && count < 16)
+         {
+            var pr:Projectile = projList[idx];
+            if(Boolean(pr) && !pr.Dead && pr.Visible)
+            {
+               var ownerId:int = pr.ID;
+               if(ownerId <= 0 && Boolean(pr.getOwner()) && pr.getOwner() is Character)
+               {
+                  ownerId = Character(pr.getOwner()).ID;
+               }
+               else if(ownerId <= 0 && Boolean(pr.getOwner()) && pr.getOwner() is Item)
+               {
+                  ownerId = Item(pr.getOwner()).PlayerID;
+               }
+               buffer.writeByte(ownerId);
+               buffer.writeFloat(pr.X);
+               buffer.writeFloat(pr.Y);
+               buffer.writeFloat(pr.netXSpeed());
+               buffer.writeFloat(pr.netYSpeed());
+               count++;
+            }
+            idx++;
+         }
+         if(Boolean(_api.ItemsRef) && count < 16)
+         {
+            var itemList:* = _api.ItemsRef.ItemsInUse;
+            idx = 0;
+            while(idx < itemList.length && count < 16)
+            {
+               var it:Item = itemList[idx];
+               // IState.TOSS == 2 covers thrown turnips/items; Dangerous covers active hazards.
+               if(Boolean(it) && !it.Dead && !it.PickedUp && (it.inState(2) || it.Dangerous))
+               {
+                  buffer.writeByte(it.PlayerID);
+                  buffer.writeFloat(it.X);
+                  buffer.writeFloat(it.Y);
+                  buffer.writeFloat(it.netXSpeed());
+                  buffer.writeFloat(it.netYSpeed());
+                  count++;
+               }
+               idx++;
+            }
+         }
+         var endPos:uint = buffer.position;
+         buffer.position = countPos;
+         buffer.writeByte(count);
+         buffer.position = endPos;
+      }
+
+      private static function rlCollectMinimalProjectiles() : Array
+      {
+         var out:Array = [];
+         var projList:* = _api.Projectiles;
+         var idx:int = 0;
+         while(idx < projList.length && out.length < 16)
+         {
+            var pr:Projectile = projList[idx];
+            if(Boolean(pr) && !pr.Dead && pr.Visible)
+            {
+               var ownerId:int = pr.ID;
+               if(ownerId <= 0 && Boolean(pr.getOwner()) && pr.getOwner() is Character)
+               {
+                  ownerId = Character(pr.getOwner()).ID;
+               }
+               else if(ownerId <= 0 && Boolean(pr.getOwner()) && pr.getOwner() is Item)
+               {
+                  ownerId = Item(pr.getOwner()).PlayerID;
+               }
+               out.push({"owner":ownerId,"x":pr.X,"y":pr.Y,"xs":pr.netXSpeed(),"ys":pr.netYSpeed()});
+            }
+            idx++;
+         }
+         if(Boolean(_api.ItemsRef) && out.length < 16)
+         {
+            var itemList:* = _api.ItemsRef.ItemsInUse;
+            idx = 0;
+            while(idx < itemList.length && out.length < 16)
+            {
+               var it:Item = itemList[idx];
+               if(Boolean(it) && !it.Dead && !it.PickedUp && (it.inState(2) || it.Dangerous))
+               {
+                  out.push({"owner":it.PlayerID,"x":it.X,"y":it.Y,"xs":it.netXSpeed(),"ys":it.netYSpeed()});
+               }
+               idx++;
+            }
+         }
+         return out;
       }
 
       private static function rlSendEpisode(param1:int) : void
@@ -1429,14 +1541,11 @@ package com.mcleodgaming.ssf2.modapi
          {
             _loc4_ = true;
          }
-         finally
+         _rlBranchPlayer = 0;
+         _rlFastReplayActive = false;
+         if(isReady() && !_api.ResearchPaused)
          {
-            _rlBranchPlayer = 0;
-            _rlFastReplayActive = false;
-            if(isReady() && !_api.ResearchPaused)
-            {
-               _api.setResearchPaused(true);
-            }
+            _api.setResearchPaused(true);
          }
          if(!isReady())
          {
@@ -1588,6 +1697,12 @@ package com.mcleodgaming.ssf2.modapi
                   "move":_loc5_,
                   "frameNum":_loc4_.CurrentFrameNum,
                   "atkExec":_loc5_ != null ? _loc4_.getExecTime() : 0,
+                  "hitLag":_loc4_.HitLag,
+                  "maxJump":_loc4_.MaxJump,
+                  "invincible":_loc4_.isInvincible() ? 1 : 0,
+                  "intangible":_loc4_.isIntangible() ? 1 : 0,
+                  "atkIASA":(_loc5_ != null && Boolean(_loc4_.AttackStateData) && (Boolean(_loc4_.AttackStateData.IASA) || Boolean(_loc4_.AttackStateData.AllowFullInterrupt))) ? 1 : 0,
+                  "holdingItem":(Boolean(_loc4_.HoldingItem) && Boolean(_loc4_.ItemObj)) ? 1 : 0,
                   "hanging":_loc4_.Hanging ? 1 : 0,
                   "dead":_loc4_.Dead ? 1 : 0,
                   "controls":_loc4_.getControlBitsAPI(false)
@@ -1601,7 +1716,8 @@ package com.mcleodgaming.ssf2.modapi
             "frame":_api.ElapsedFrames,
             "paused":_api.Paused ? 1 : 0,
             "ended":_api.GameEnded ? 1 : 0,
-            "chars":_loc1_
+            "chars":_loc1_,
+            "projs":rlCollectMinimalProjectiles()
          };
       }
 

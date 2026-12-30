@@ -19,9 +19,9 @@ from ssf2_rl import bc
 EXPORT = "f0db27bfebf39b0cafa63f89e6c5f0147957bd32d3e3f402eaa6a0701fccf170"
 
 
-def policy() -> bc.GRUPolicy:
+def policy(obs_dim: int = bc.OBS_DIM) -> bc.GRUPolicy:
     model = bc.GRUPolicy(embed_states=True, fixed_settings=True, geometry=True,
-                         tx_like=True, hidden_size=512, layers=3)
+                         tx_like=True, hidden_size=512, layers=3, obs_dim=obs_dim)
     assert model.tx is not None
     for block in model.tx.blocks:
         block.ff = nn.Sequential(nn.LayerNorm(512, eps=0.), nn.Linear(512, 1024),
@@ -103,6 +103,7 @@ def probe(source: Path, archive: Path, output: Path, indices: list[int], epochs:
         raise ValueError("Provide training and holdout games, positive epochs and a new output path")
     torch.set_num_threads(4)
     *train, test = captures(archive, indices)
+    obs_dim = train[0][0].shape[1] - 2 - 8
     x, y, valid = bc.sequence_windows(train)
     y = y[..., bc.GAMEPLAY_COLUMNS]
     previous = x[..., -len(bc.BITS):][..., bc.GAMEPLAY_COLUMNS]
@@ -114,7 +115,7 @@ def probe(source: Path, archive: Path, output: Path, indices: list[int], epochs:
     print(f"Repeat previous mask: {(prev == target).all(-1).float().mean():.2%} exact")
     for base in ("random", "slippi"):
         torch.manual_seed(42)
-        model = policy()
+        model = policy(obs_dim)
         assert model.tx is not None
         if base == "slippi":
             transfer(model.tx, source)

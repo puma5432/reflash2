@@ -438,6 +438,12 @@ def test_mirror_offset_stage_and_directional_labels():
     x[:, 20] = -1
     x[:, 32] = 1
     x[:, 35] = 1
+    x[:, bc.FEATURE_NAMES.index("opp_proj_active")] = 1
+    x[:, bc.FEATURE_NAMES.index("opp_proj_dx")] = .5
+    x[:, bc.FEATURE_NAMES.index("opp_proj_dy")] = -.25
+    x[:, bc.FEATURE_NAMES.index("opp_proj_vx")] = -.4
+    x[:, bc.FEATURE_NAMES.index("me_proj_dx")] = -.75
+    x[:, bc.FEATURE_NAMES.index("me_proj_vx")] = .8
     x[:, -2:] = 9
     names = [bc.BIT_NAMES[b] for b in bc.BITS]
     prev = np.zeros((2, len(names)), dtype=bool)
@@ -448,7 +454,12 @@ def test_mirror_offset_stage_and_directional_labels():
     mx, my, mp, stage = bc.mirror_replay(pairs)
     assert mx[0, 0].item() == pytest.approx((150.6 + 661.8 - 100) / 400)
     assert mx[0, 2].item() == pytest.approx(-.1)
-    assert mx[0, [4, 20, 32, 35, 38]].tolist() == [-1, 1, -1, 1, 9]
+    assert mx[0, [4, 20, 32, 35, bc.OBS_DIM]].tolist() == [-1, 1, -1, 1, 9]
+    assert mx[0, bc.FEATURE_NAMES.index("opp_proj_dx")].item() == pytest.approx(-.5)
+    assert mx[0, bc.FEATURE_NAMES.index("opp_proj_dy")].item() == pytest.approx(-.25)
+    assert mx[0, bc.FEATURE_NAMES.index("opp_proj_vx")].item() == pytest.approx(.4)
+    assert mx[0, bc.FEATURE_NAMES.index("me_proj_dx")].item() == pytest.approx(.75)
+    assert mx[0, bc.FEATURE_NAMES.index("me_proj_vx")].item() == pytest.approx(-.8)
     assert mp[:, names.index("RIGHT")].all() and my[:, names.index("C_LEFT")].all()
     g = bc.ledge_features(x, stage)
     assert g.shape == (2, 8) and g[0, 3] == 1 and g[0, 7] == 0
@@ -572,7 +583,7 @@ def test_both_state_embeddings_learn_and_reload(tmp_path):
     obs[-2:] = [0, 58]
     inputs = torch.cat((bc.features(obs), torch.zeros(len(bc.BITS))))
     logits, _ = model(inputs[None, None])
-    assert model.gru.input_size == 38 + 32 + 18
+    assert model.gru.input_size == bc.OBS_DIM + 32 + 18
     assert logits.shape == (1, 1, 18)
     logits.sum().backward()
     grad = model.state_embedding.weight.grad
@@ -738,10 +749,11 @@ def test_peach_and_multifighter_training_isolate_cache_keys(tmp_path, monkeypatc
     monkeypatch.setattr(bc, "stop_game", lambda: None)
 
     cache = tmp_path / "cache"
+    ver_dir = f"v{bc.CACHE_VERSION}"
     # Pre-seed a single-Marth capture at {digest}.npz with marker value 99.0 to ensure Peach never collides with it.
     y = torch.zeros(4, len(bc.BITS))
     bc.save_capture(
-        cache / "v1" / f"{digest}.npz",
+        cache / ver_dir / f"{digest}.npz",
         (torch.full((4, bc.OBS_DIM), 99.0), y, y.bool().numpy(), "battlefield"),
     )
 
@@ -766,7 +778,7 @@ def test_peach_and_multifighter_training_isolate_cache_keys(tmp_path, monkeypatc
     )
     # Peach captured slot 0 into {digest}-p1.npz rather than reading Marth's {digest}.npz!
     assert (shared.name, 0) in captured_slots
-    assert (cache / "v1" / f"{digest}-p1.npz").is_file()
+    assert (cache / ver_dir / f"{digest}-p1.npz").is_file()
     saved = torch.load(peach_cp, weights_only=True)
     assert saved["fighters"] == ["peach"]
     act, _ = bc.load_policy(peach_cp)
@@ -793,3 +805,51 @@ def test_peach_and_multifighter_training_isolate_cache_keys(tmp_path, monkeypatc
     for fighter_name in ("peach", "marth"):
         fn, _ = bc.load_policy(joint_cp, fighter=fighter_name)
         assert isinstance(fn(np.zeros(bc.OBS_DIM, dtype=np.float32)), int)
+
+
+def test_v2_combat_and_nearest_projectile_features():
+    frame = {
+        "frame": 10,
+        "paused": 0,
+        "chars": [
+            {
+                "id": 1, "x": 100.0, "y": 200.0, "nxs": 0.0, "nys": 0.0,
+                "facing": 1, "damage": 20.0, "stocks": 4, "ground": 1,
+                "jumpCount": 1, "maxJump": 6, "shieldPower": 100.0, "shielding": 0,
+                "hitstun": 0, "atkFrame": 1, "atkExec": 5.0, "atkIASA": 1,
+                "hitLag": 8.0, "invincible": 0, "intangible": 1, "holdingItem": 1,
+                "hanging": 0, "dead": 0, "controls": 0,
+            },
+            {
+                "id": 2, "x": 300.0, "y": 200.0, "nxs": 0.0, "nys": 0.0,
+                "facing": 0, "damage": 40.0, "stocks": 3, "ground": 0,
+                "jumpCount": 2, "maxJump": 2, "shieldPower": 80.0, "shielding": 0,
+                "hitstun": 1, "atkFrame": 0, "atkExec": 0.0, "atkIASA": 0,
+                "hitLag": 0.0, "invincible": 1, "intangible": 0, "holdingItem": 0,
+                "hanging": 0, "dead": 0, "controls": 0,
+            },
+        ],
+        "projs": [
+            {"owner": 2, "x": 500.0, "y": 200.0, "xs": -10.0, "ys": 0.0},
+            {"owner": 2, "x": 180.0, "y": 160.0, "xs": -15.0, "ys": 5.0},
+            {"owner": 1, "x": 260.0, "y": 200.0, "xs": 12.5, "ys": -2.5},
+        ],
+    }
+    obs = bc.bc_observation(frame, 1)
+    assert obs.shape == (bc.OBS_DIM,)
+    idx = bc.FEATURE_NAMES.index
+    assert obs[idx("me_intangible")] == 1.0 and obs[idx("me_invincible")] == -1.0
+    assert obs[idx("me_hitlag")] == pytest.approx(8.0 / 20.0)
+    assert obs[idx("me_iasa")] == 1.0
+    assert obs[idx("me_jumps_left")] == pytest.approx(5.0 / 5.0)
+    assert obs[idx("me_holding_item")] == 1.0
+    assert obs[idx("opp_invincible")] == 1.0 and obs[idx("opp_jumps_left")] == 0.0
+    # Picks the closer enemy projectile at (180, 160) relative to P1 at (100, 200).
+    assert obs[idx("opp_proj_active")] == 1.0
+    assert obs[idx("opp_proj_dx")] == pytest.approx(80.0 / 400.0)
+    assert obs[idx("opp_proj_dy")] == pytest.approx(-40.0 / 400.0)
+    assert obs[idx("opp_proj_vx")] == pytest.approx(-15.0 / 25.0)
+    # Own projectile at (260, 200) is measured relative to opponent at (300, 200).
+    assert obs[idx("me_proj_active")] == 1.0
+    assert obs[idx("me_proj_dx")] == pytest.approx(-40.0 / 400.0)
+    assert obs[idx("me_proj_vx")] == pytest.approx(12.5 / 25.0)

@@ -261,8 +261,13 @@ fighter's slot (default `--fighter marth`; pass e.g. `--fighter peach`, repeat
 policies), checks replay timing, and trains on 18 next-tick controls (no pause).
 `JUMP`, `JUMP2`, and `JUMP3` share the `JUMP` label, and `SHIELD` and `SHIELD2`
 share the `SHIELD` label. `TAP_JUMP` stays separate. Existing 19- and 21-output
-checkpoints and 19-column `.npz` caches remain compatible without recapture.
-Reusable models, feature builders, and checkpoint loaders live in `ssf2_rl.bc`.
+checkpoints, 38-feature (`v1`) checkpoints, and 19-column `.npz` caches remain
+compatible without recapture. New captures (`CACHE_VERSION = 2`) record 60 base
+continuous features—adding per-fighter invincibility, intangibility, hitlag,
+IASA, remaining jumps, and held-item flags plus nearest incoming and owned
+projectile/thrown-item relative coordinates and velocities (`RLB3`/`EPI0`
+layout 2). Reusable models, feature builders, and checkpoint loaders live in
+`ssf2_rl.bc`.
 It prints per-input precision and recall and compares against repeating the
 previous saved input, a baseline with access to the demonstrator's last input.
 Repeat `--extra-train MATCH.ssfrec` to add more training replays. The report

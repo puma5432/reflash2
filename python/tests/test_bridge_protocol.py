@@ -7,7 +7,14 @@ import zlib
 import numpy as np
 import pytest
 
-from ssf2_rl.protocol.binary import BINARY_CHAR, BINARY_PREFIX, decode_binary_state, decode_episode
+from ssf2_rl.protocol.binary import (
+    BINARY_CHAR,
+    BINARY_CHAR_V2_EXTRA,
+    BINARY_PREFIX,
+    BINARY_PROJ,
+    decode_binary_state,
+    decode_episode,
+)
 from ssf2_rl.protocol.bridge import BridgeError, SSF2Bridge
 
 
@@ -23,6 +30,30 @@ def test_motion_records_match_across_transports() -> None:
     assert (fighter["animation"], fighter["move"], fighter["frameNum"]) == ("jump", None, 7)
     with pytest.raises(ValueError, match="truncated"):
         decode_binary_state(1, payload[:-1], {})
+
+
+def test_layout2_combat_and_projectile_records_match_across_transports() -> None:
+    char = BINARY_CHAR.pack(1, 0, 0, 0, 0, 1, 0, 4, 1, 1, 75, 32, 0, 0)
+    motion = b"\x00\x04idle\x00\x04fair" + struct.pack(">i", 5)
+    extra = BINARY_CHAR_V2_EXTRA.pack(6.0, 6, 1 | 4 | 8)
+    projs = struct.pack(">B", 2) + BINARY_PROJ.pack(2, 120.0, -40.0, -12.5, 2.0) + BINARY_PROJ.pack(-1, 0.0, 10.0, 0.0, 5.0)
+    record = char + motion + extra + projs
+    payload = BINARY_PREFIX.pack(9, 4, 15, 0, 0, 1, 2) + record
+    live, gen = decode_binary_state(1, payload, {1: "Kirby"})
+    assert gen == 4
+    ep_raw = struct.pack(">iBBB", 15, 0, 0, 64 | 1) + record
+    replay = decode_episode(4, 1, zlib.compress(ep_raw), {1: "Kirby"})
+    assert live["chars"] == replay["frames"][0]["chars"]
+    assert live["projs"] == replay["frames"][0]["projs"]
+    fighter = live["chars"][0]
+    assert (fighter["hitLag"], fighter["maxJump"]) == (6.0, 6)
+    assert (fighter["invincible"], fighter["intangible"], fighter["atkIASA"], fighter["holdingItem"]) == (1, 0, 1, 1)
+    assert live["projs"] == [
+        {"owner": 2, "x": 120.0, "y": -40.0, "xs": -12.5, "ys": 2.0},
+        {"owner": -1, "x": 0.0, "y": 10.0, "xs": 0.0, "ys": 5.0},
+    ]
+    with pytest.raises(ValueError, match="truncated"):
+        decode_binary_state(1, payload[:-2], {})
 
 
 def test_binary_step_complete_decodes_minimal_state() -> None:

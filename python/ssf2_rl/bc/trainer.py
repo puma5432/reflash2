@@ -17,8 +17,13 @@ from .features import (
     FEATURE_NAMES,
     GAMEPLAY_COLUMNS,
     GAME_BITS,
+    LEGACY_FEATURE_NAMES,
+    LEGACY_MOVE_FEATURES,
+    LEGACY_OBS_DIM,
+    LEGACY_STATE_FEATURES,
     MIRROR_STAGES,
     MOVE_FEATURES,
+    OBS_DIM,
     ReplayPairs,
     STATE_FEATURES,
     compare,
@@ -46,7 +51,7 @@ def fit(
     lr: float,
     batch_size: int = 256,
 ) -> nn.Sequential:
-    model = make_model(y.shape[1]).to(x.device)
+    model = make_model(y.shape[1], x.shape[1]).to(x.device)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     loss_fn = nn.BCEWithLogitsLoss()
     for _ in range(epochs):
@@ -125,8 +130,18 @@ def train_gru(
         profile = counts.most_common(1)[0][0]
         controller_profile(holdout)
         print(f"Fixed playback settings: {describe_mask(profile) or 'none'}")
-    embed_states = training[0][0].shape[1] in (len(STATE_FEATURES), len(MOVE_FEATURES))
-    if (training[0][0].shape[1] == len(MOVE_FEATURES)) != (motion_vocab is not None):
+    raw_width = training[0][0].shape[1]
+    is_legacy_v1 = raw_width in (
+        LEGACY_OBS_DIM,
+        len(LEGACY_STATE_FEATURES),
+        len(LEGACY_MOVE_FEATURES),
+    )
+    obs_dim = LEGACY_OBS_DIM if is_legacy_v1 else OBS_DIM
+    state_feats = LEGACY_STATE_FEATURES if is_legacy_v1 else STATE_FEATURES
+    move_feats = LEGACY_MOVE_FEATURES if is_legacy_v1 else MOVE_FEATURES
+    base_feats = LEGACY_FEATURE_NAMES if is_legacy_v1 else FEATURE_NAMES
+    embed_states = raw_width in (len(state_feats), len(move_feats))
+    if (raw_width == len(move_feats)) != (motion_vocab is not None):
         raise ValueError("Motion features and vocabulary must be provided together")
     if geometry:
 
@@ -160,6 +175,7 @@ def train_gru(
         tx_like=tx_like,
         lstm_head=lstm_head,
         context_dim=0 if val_context is None else val_context.numel(),
+        obs_dim=obs_dim,
     )
     model.to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=0.0003)
@@ -309,11 +325,11 @@ def train_gru(
             "lstm_head": lstm_head,
             "mirror_stages": config["mirror_stages"],
             "features": (
-                MOVE_FEATURES
+                move_feats
                 if motion_vocab
-                else STATE_FEATURES
+                else state_feats
                 if embed_states
-                else FEATURE_NAMES
+                else base_feats
             ),
             "motion_vocab": motion_vocab,
             "bits": (GAME_BITS if fixed_settings else BITS).tolist(),

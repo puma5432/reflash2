@@ -19,16 +19,18 @@ if [[ "${1:-}" == "--1312" ]]; then
   WORK="$REPO_ROOT/.macos/swf_work_1312"
   PAYLOAD="$REPO_ROOT/.macos/payloads/1.3.1.2"
   PATCHES="$REPO_ROOT/tools/rl/patches/1.3.1.2"
+  python3 "$REPO_ROOT/tools/rl/scripts/sync_1312_bridge.py"
   mkdir -p "$WORK"
   cp "$SRC/SSF2.swf" "$WORK/SSF2_patched.swf"
 
-  echo "Patching 1.3.1.2 Config + StageData + Main + AI via FFDec ..."
+  echo "Patching 1.3.1.2 Config + StageData + Main + AI + SSF2GameObject via FFDec ..."
   java -Xmx4g -jar "$FFDEC" -air -replace \
     "$WORK/SSF2_patched.swf" "$WORK/SSF2_patched.swf" \
     com.mcleodgaming.ssf2.Config "$PATCHES/Config_patched.as" \
     com.mcleodgaming.ssf2.engine.StageData "$PATCHES/StageData_patched.as" \
     com.mcleodgaming.ssf2.Main "$PATCHES/Main_patched.as" \
-    com.mcleodgaming.ssf2.engine.AI "$PATCHES/AI_patched.as"
+    com.mcleodgaming.ssf2.engine.AI "$PATCHES/AI_patched.as" \
+    com.mcleodgaming.ssf2.api.SSF2GameObject "$PATCHES/SSF2GameObject_patched.as"
 
   rm -rf "$PAYLOAD"
   mkdir -p "$PAYLOAD"

@@ -60,3 +60,37 @@ def test_shared_update(residual, lstm, tx_like):
     assert not sp.update(model, optimizer, traces, [0.] * 4, .99)["updated"]
     assert sp.update(model, optimizer, traces, [0., 0., 0., 1.], .99)["grad_norm"] > 0
     assert not torch.equal(old, model.head.weight)
+
+
+def test_cross_character_evaluation_swaps_fighters_with_seats(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    checkpoints = {
+        "peach.pt": {"fighters": ["peach"]},
+        "marth.pt": {"fighters": ["marth"]},
+    }
+    monkeypatch.setattr(torch, "load", lambda path, **kw: checkpoints[path.name])
+    restored = []
+
+    def fake_restore(saved, stage, opponent, fighter="marth"):
+        restored.append((fighter, opponent, stage))
+        return MagicMock(), None, stage
+
+    monkeypatch.setattr(sp.bc, "restore_model", fake_restore)
+    monkeypatch.setattr(
+        sp.bc,
+        "make_player",
+        lambda saved, model, ctx, stage, temp, seed: ((saved["fighters"][0], seed), stage, None),
+    )
+    monkeypatch.setattr(sp.bc, "PolicyBot", lambda char, act, **kw: (char, act))
+    seats = []
+
+    def fake_match(players, stage, limit):
+        seats.append((players[1][0], players[2][0]))
+        return dict(result="p1", ticks=10)
+
+    monkeypatch.setattr(mirrors, "match", fake_match)
+    mirrors.evaluate(tmp_path / "peach.pt", tmp_path / "marth.pt", tmp_path / "cross.csv",
+                     "battlefield", 1, 50, 100)
+    assert restored == [("peach", "marth", "battlefield"), ("marth", "peach", "battlefield")]
+    assert seats == [("peach", "marth"), ("marth", "peach")]

@@ -17,13 +17,20 @@ from .features import (
     LEDGES,
     LEGACY_19_BITS,
     LEGACY_BITS,
+    LEGACY_FEATURE_NAMES,
     LEGACY_GAMEPLAY_COLUMNS,
     LEGACY_GAME_BITS,
+    LEGACY_MOVE_FEATURES,
+    LEGACY_OBS_DIM,
+    LEGACY_STATE_FEATURES,
     MOVE_FEATURES,
+    OBS_DIM,
     SETTING_BITS,
     STATE_FEATURES,
+    bc_observation,
     features,
     ledge_features,
+    legacy_state_observation,
     match_features,
     motion_ids,
     motion_row,
@@ -50,9 +57,19 @@ def restore_model(
     opponent: str,
     fighter: str | None = None,
 ):
-    embed_states = saved["features"] in (STATE_FEATURES, MOVE_FEATURES)
+    saved_features = saved["features"]
+    is_legacy_v1 = saved_features in (
+        LEGACY_FEATURE_NAMES,
+        LEGACY_STATE_FEATURES,
+        LEGACY_MOVE_FEATURES,
+    )
+    obs_dim = LEGACY_OBS_DIM if is_legacy_v1 else OBS_DIM
+    state_feats = LEGACY_STATE_FEATURES if is_legacy_v1 else STATE_FEATURES
+    move_feats = LEGACY_MOVE_FEATURES if is_legacy_v1 else MOVE_FEATURES
+    base_feats = LEGACY_FEATURE_NAMES if is_legacy_v1 else FEATURE_NAMES
+    embed_states = saved_features in (state_feats, move_feats)
     motion_vocab = saved.get("motion_vocab")
-    if (saved["features"] == MOVE_FEATURES) != (motion_vocab is not None):
+    if (saved_features == move_feats) != (motion_vocab is not None):
         raise ValueError("Checkpoint motion layout and vocabulary disagree")
     if motion_vocab is not None and (
         motion_vocab.get("") != 1
@@ -72,7 +89,7 @@ def restore_model(
         if fixed
         else (BITS.tolist(), LEGACY_19_BITS.tolist(), LEGACY_BITS)
     )
-    if saved["bits"] not in layouts or not (embed_states or saved["features"] == FEATURE_NAMES):
+    if saved["bits"] not in layouts or not (embed_states or saved_features == base_feats):
         raise ValueError("Checkpoint uses an unsupported action or observation layout")
     output_bits = np.asarray(saved["bits"], dtype=np.int64)
     stage = stage if stage is not None else saved["stage"]
@@ -105,9 +122,10 @@ def restore_model(
             context_dim=context.numel(),
             fixed_settings=fixed,
             input_bits=input_bits,
+            obs_dim=obs_dim,
         )
     elif architecture == "mlp" and not embed_states:
-        model = make_model(len(output_bits))
+        model = make_model(len(output_bits), obs_dim)
     else:
         raise ValueError("Unsupported checkpoint architecture or button layout")
     model.eval()
@@ -133,7 +151,18 @@ def make_player(
     gameplay_cols = LEGACY_GAMEPLAY_COLUMNS if uses_legacy_19 else GAMEPLAY_COLUMNS
     geometry = saved.get("geometry", False)
     motion_vocab = saved.get("motion_vocab")
-    embed_states = saved["features"] in (STATE_FEATURES, MOVE_FEATURES)
+    saved_features = saved["features"]
+    is_legacy_v1 = saved_features in (
+        LEGACY_FEATURE_NAMES,
+        LEGACY_STATE_FEATURES,
+        LEGACY_MOVE_FEATURES,
+    )
+    embed_states = saved_features in (
+        STATE_FEATURES,
+        MOVE_FEATURES,
+        LEGACY_STATE_FEATURES,
+        LEGACY_MOVE_FEATURES,
+    )
     hidden = None
     previous = (
         torch.from_numpy((input_bits & profile) != 0).float()
@@ -164,7 +193,10 @@ def make_player(
             previous = choose(model(x), temperature, generator)
         return int(output_bits[previous.bool().numpy()].sum())
 
-    builder = state_observation if embed_states else build_obs
+    if is_legacy_v1:
+        builder = legacy_state_observation if embed_states else build_obs
+    else:
+        builder = state_observation if embed_states else bc_observation
     unclipped = geometry or saved.get("mirror", False)
     if unclipped or motion_vocab is not None:
 

@@ -4452,10 +4452,12 @@ package com.mcleodgaming.ssf2.engine
          {
             this.PERFORMALL();
          }
-         finally
+         catch(e:Error)
          {
             this.m_researchStepping = false;
+            throw e;
          }
+         this.m_researchStepping = false;
          return true;
       }
       

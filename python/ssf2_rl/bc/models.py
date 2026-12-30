@@ -6,21 +6,21 @@ import numpy as np
 import torch
 from torch import nn
 
-from ..policy.observation import OBS_DIM
 from .features import (
     BITS,
     BIT_NAMES,
     EMBED_DIM,
     GAMEPLAY_COLUMNS,
+    OBS_DIM,
     ReplayPairs,
     SETTING_NAMES,
     STATE_COUNT,
 )
 
 
-def make_model(output_dim: int = len(BITS)) -> nn.Sequential:
+def make_model(output_dim: int = len(BITS), input_dim: int = OBS_DIM) -> nn.Sequential:
     return nn.Sequential(
-        nn.Linear(OBS_DIM, 128),
+        nn.Linear(input_dim, 128),
         nn.ReLU(),
         nn.Linear(128, 128),
         nn.ReLU(),
@@ -242,12 +242,14 @@ class GRUPolicy(nn.Module):
         tx_like: bool = False,
         lstm_head: bool = False,
         input_bits: np.ndarray = BITS,
+        obs_dim: int = OBS_DIM,
     ) -> None:
         super().__init__()
+        self.obs_dim = obs_dim
         self.input_bits_count = len(input_bits)
         self.gameplay_columns = np.asarray([BIT_NAMES[b] not in SETTING_NAMES for b in input_bits])
         self.state_embedding = nn.Embedding(STATE_COUNT, EMBED_DIM) if embed_states else None
-        width = OBS_DIM + self.input_bits_count + (2 * EMBED_DIM if embed_states else 0)
+        width = self.obs_dim + self.input_bits_count + (2 * EMBED_DIM if embed_states else 0)
         self.motion_embedding = None
         if motion_size:
             if not embed_states:
@@ -289,9 +291,9 @@ class GRUPolicy(nn.Module):
         hidden: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.state_embedding is not None:
-            obs = inputs[..., :OBS_DIM]
-            ids = inputs[..., OBS_DIM : OBS_DIM + 2]
-            buttons = inputs[..., OBS_DIM + 2 :]
+            obs = inputs[..., : self.obs_dim]
+            ids = inputs[..., self.obs_dim : self.obs_dim + 2]
+            buttons = inputs[..., self.obs_dim + 2 :]
             embedded = self.state_embedding(ids.long()).flatten(-2)
             if self.motion_embedding is not None:
                 motion = self.motion_embedding(buttons[..., :4].long()).flatten(-2)
