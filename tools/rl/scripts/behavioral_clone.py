@@ -13,7 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 from queue import Queue
 from time import perf_counter
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import numpy as np
 import torch
@@ -119,7 +119,7 @@ from ssf2_rl.bc import (
     valid_saved_stream,
 )
 from ssf2_rl.game.controls import ALL_BITS, describe_mask
-from ssf2_rl.game.launcher import WORKER_PORTS
+from ssf2_rl.game.launcher import WORKER_PORTS, port_open
 
 
 @dataclass(frozen=True)
@@ -215,7 +215,9 @@ def _capture_file_group(
             )
             if spec.target is not None:
                 save_capture(spec.target, pairs, motion=motion)
-            results.append((spec, pairs, motion))
+                results.append((spec, None, None))
+            else:
+                results.append((spec, pairs, motion))
         return results
     results = []
     for spec in group:
@@ -237,7 +239,9 @@ def _capture_file_group(
         )
         if spec.target is not None:
             save_capture(spec.target, pairs, motion=motion)
-        results.append((spec, pairs, motion))
+            results.append((spec, None, None))
+        else:
+            results.append((spec, pairs, motion))
     return results
 
 
@@ -302,7 +306,7 @@ def train(
     if threads < 1 or eval_every < 1 or not 1 <= capture_workers <= len(WORKER_PORTS) or (batch_size is not None and batch_size < 1):
         raise ValueError(f"Threads, evaluation interval and batch size must be positive; capture_workers must be 1..{len(WORKER_PORTS)}")
     if capture_only:
-        if cache_dir is None or cache_only or resume is not None or init_from is not None:
+        if cache_dir is None or (cache_only and not colab_zip) or resume is not None or init_from is not None:
             raise ValueError("--capture-only requires --cache-dir without --cache-only, --resume, or --init-from")
         gru_epochs = 1  # Allow recurrent feature flags during capture.
     if multi_fighter and (gru_epochs is None or not match_context):
@@ -390,7 +394,7 @@ def train(
         if entry.is_dir():
             scanned_dirs = True
             for candidate in sorted(entry.rglob("*.ssfrec")):
-                if not candidate.is_file():
+                if not candidate.is_file() or candidate.name.startswith("._") or "__MACOSX" in candidate.parts:
                     continue
                 digest = sha256(candidate.read_bytes()).hexdigest()
                 if digest in seen:
@@ -555,7 +559,8 @@ def train(
                                 fighters=fighters,
                                 player_names=player_names,
                             ):
-                                fresh_captures[(spec.digest, spec.slot)] = (pairs, motion)
+                                if pairs is not None:
+                                    fresh_captures[(spec.digest, spec.slot)] = (pairs, motion)
                         except BridgeError:
                             if env is not None:
                                 env.close()
@@ -577,7 +582,8 @@ def train(
                                     fighters=fighters,
                                     player_names=player_names,
                                 ):
-                                    fresh_captures[(spec.digest, spec.slot)] = (pairs, motion)
+                                    if pairs is not None:
+                                        fresh_captures[(spec.digest, spec.slot)] = (pairs, motion)
                             except (ValueError, BridgeError, LaunchError) as retry_exc:
                                 print(f"Skipping {group[0].path.name}: {retry_exc}")
                                 failed_digests.add(digest)
@@ -607,12 +613,26 @@ def train(
                 with ExitStack() as stack:
                     pool_queue: Queue[int] = Queue()
                     envs: dict[int, SSF2Env] = {}
+                    worker_ctxs: dict[int, object] = {}
                     for wid in range(worker_count):
-                        port = stack.enter_context(launch_worker(WORKER_PORTS[wid], game_version=ver, visible=False))
+                        port = WORKER_PORTS[wid]
+                        ctx = launch_worker(port, game_version=ver, visible=False)
+                        ctx.__enter__()
+                        worker_ctxs[port] = ctx
+                        stack.callback(lambda p=port: worker_ctxs[p].__exit__(None, None, None))
                         envs[port] = stack.enter_context(
                             closing(SSF2Env(port=port, auto_launch=False, step_timeout=20, game_version=ver))
                         )
                         pool_queue.put(port)
+
+                    def _recover_worker(port: int) -> None:
+                        envs[port].close()
+                        if not port_open("127.0.0.1", port):
+                            worker_ctxs[port].__exit__(None, None, None)
+                            new_ctx = launch_worker(port, game_version=ver, visible=False)
+                            new_ctx.__enter__()
+                            worker_ctxs[port] = new_ctx
+                        envs[port] = SSF2Env(port=port, auto_launch=False, step_timeout=20, game_version=ver)
 
                     def _run_group(item: tuple[str, list[_CaptureSpec]]):
                         digest, group = item
@@ -631,21 +651,40 @@ def train(
                                 ),
                                 None,
                             )
-                        except (ValueError, BridgeError) as exc:
+                        except BridgeError as exc:
+                            try:
+                                _recover_worker(port)
+                            except Exception:
+                                pass
+                            if not group[0].from_dir:
+                                raise
+                            return digest, None, exc
+                        except ValueError as exc:
                             if not group[0].from_dir:
                                 raise
                             return digest, None, exc
                         finally:
                             pool_queue.put(port)
 
+                    t_ver = perf_counter()
                     with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                        for digest, captured_list, err in executor.map(_run_group, items):
+                        for done_idx, (digest, captured_list, err) in enumerate(executor.map(_run_group, items), 1):
                             if err is not None or captured_list is None:
-                                print(f"Skipping {groups[digest][0].path.name}: {err}")
+                                print(f"Skipping {groups[digest][0].path.name}: {err}", flush=True)
                                 failed_digests.add(digest)
                             else:
                                 for spec, pairs, motion in captured_list:
-                                    fresh_captures[(spec.digest, spec.slot)] = (pairs, motion)
+                                    if pairs is not None:
+                                        fresh_captures[(spec.digest, spec.slot)] = (pairs, motion)
+                            if len(items) >= 50 and (done_idx % 50 == 0 or done_idx == len(items)):
+                                elapsed = perf_counter() - t_ver
+                                rate = done_idx / max(elapsed, 1e-6)
+                                rem = (len(items) - done_idx) / max(rate, 1e-6)
+                                print(
+                                    f"[capture {ver}] {done_idx:,}/{len(items):,} files "
+                                    f"({elapsed / 60:.1f}m elapsed, ~{rem / 60:.1f}m remaining)",
+                                    flush=True,
+                                )
 
     if failed_digests:
         train_specs = [spec for spec in train_specs if spec.digest not in failed_digests]
@@ -690,9 +729,13 @@ def train(
                     assert spec.target is not None
                     if spec.path not in archived:
                         paths.append(f"replays/{len(paths)}/{spec.path.name}")
-                        archive.write(spec.path, paths[-1])
+                        archive.write(spec.path, paths[-1], compress_type=ZIP_STORED)
                         archived.add(spec.path)
-                    archive.write(spec.hit or spec.target, Path("cache") / spec.target.relative_to(cache_dir))
+                    archive.write(
+                        spec.hit or spec.target,
+                        Path("cache") / spec.target.relative_to(cache_dir),
+                        compress_type=ZIP_STORED,
+                    )
                 archive.writestr("training.json", json.dumps(dict(replays=paths, flags=flags)))
             print(f"Upload {checkpoint} to Google Drive")
         return
@@ -702,19 +745,24 @@ def train(
     final_ordered = [*train_specs, *holdout_specs]
     verbose_hits = len(final_ordered) <= 50
     cache_hits = 0
-    for spec in final_ordered:
-        if spec.hit is not None:
+    for idx, spec in enumerate(final_ordered):
+        is_holdout = idx == len(final_ordered) - 1
+        use_compact = gru_epochs is not None and not embed_moves and not is_holdout
+        cached_file = spec.hit or (spec.target if spec.target is not None and spec.target.is_file() else None)
+        if cached_file is not None:
             motion = [] if embed_moves else None
             pairs = load_capture(
-                spec.hit,
+                cached_file,
                 spec.replay,
                 embed_states=embed_states,
                 motion=motion,
                 unclipped=unclipped,
+                compact=use_compact,
             )
-            cache_hits += 1
-            if verbose_hits:
-                print(f"{spec.path.name} P{spec.slot + 1}: {len(pairs[0]):,} pairs (cache hit)")
+            if spec.hit is not None:
+                cache_hits += 1
+                if verbose_hits:
+                    print(f"{spec.path.name} P{spec.slot + 1}: {len(pairs[0]):,} pairs (cache hit)")
         else:
             pairs, motion = fresh_captures[(spec.digest, spec.slot)]
         if motion_vocab is not None and motion is not None:

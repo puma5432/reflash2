@@ -37,6 +37,7 @@ from .features import (
 )
 from .models import (
     GRUPolicy,
+    LazyWindowStore,
     make_model,
     recurrent_batches,
     sequence_inputs,
@@ -114,20 +115,21 @@ def train_gru(
     original_count = len(training)
     if fighters is not None and (opponents is None or len(fighters) != original_count):
         raise ValueError("Each fighter needs a matching opponent and training sequence")
+    extra_mirror_indices: list[int] = []
     if mirror:
-        extra = [i for i, p in enumerate(training) if p[3] in MIRROR_STAGES]
-        if not extra:
+        extra_mirror_indices = [i for i, p in enumerate(training) if p[3] in MIRROR_STAGES]
+        if not extra_mirror_indices:
             raise ValueError("No training replay supports mirroring")
-        training = training + [mirror_replay(training[i]) for i in extra]
         if opponents is not None:
-            opponents = opponents + [opponents[i] for i in extra]
+            opponents = opponents + [opponents[i] for i in extra_mirror_indices]
         if fighters is not None:
-            fighters = fighters + [fighters[i] for i in extra]
-        print(f"Mirrored {len(extra)} of {original_count} training replays")
+            fighters = fighters + [fighters[i] for i in extra_mirror_indices]
+        print(f"Mirrored {len(extra_mirror_indices)} of {original_count} training replays")
     vocab = contexts = val_context = None
     old_vocab = init_payload.get("match_vocab") if init_payload is not None else None
     if opponents is not None:
-        matches = [(pairs[3], opp) for pairs, opp in zip(training, opponents, strict=True)]
+        all_stages = [p[3] for p in training] + [training[i][3] for i in extra_mirror_indices]
+        matches = list(zip(all_stages, opponents, strict=True))
         vocab = match_vocab(matches)
         if fighters is not None:
             vocab["fighters"] = sorted(set(fighters))
@@ -165,25 +167,20 @@ def train_gru(
     if (raw_width == len(move_feats)) != (motion_vocab is not None):
         raise ValueError("Motion features and vocabulary must be provided together")
     if geometry:
-
-        def augment(p: ReplayPairs) -> ReplayPairs:
-            x, y, previous, stage = p
-            return torch.cat((x, ledge_features(x, stage)), dim=-1), y, previous, stage
-
-        training = [augment(p) for p in training]
-        holdout = augment(holdout)
+        hx, hy, hprev, hstage = holdout
+        holdout = torch.cat((hx, ledge_features(hx, hstage)), dim=-1), hy, hprev, hstage
     length = 80
-    lengths = [(len(p[0]) + length - 1) // length for p in training]
-    seq_count = len(training)
-    inputs, targets, valid = sequence_windows(
-        training, length, contexts, gameplay_only=fixed_settings
+    store = LazyWindowStore(
+        training,
+        length=length,
+        mirror=mirror,
+        geometry=geometry,
+        contexts=contexts,
+        gameplay_only=fixed_settings,
     )
-    del training
+    lengths = store.lengths
+    seq_count = store.seq_count
     pin = device.type == "cuda"
-    if pin:
-        inputs = inputs.pin_memory()
-        targets = targets.pin_memory()
-        valid = valid.pin_memory()
     model = GRUPolicy(
         embed_states,
         autoregressive=autoregressive,
@@ -234,7 +231,7 @@ def train_gru(
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     scaler = torch.amp.GradScaler("cuda") if amp else None
     loss_fn = nn.BCEWithLogitsLoss()
-    count = int(valid.sum())
+    count = store.total_pairs
     print(f"{architecture.upper()}: {sum(p.numel() for p in model.parameters()):,} parameters; "
           f"{count:,} pairs from {seq_count} sequences")
 
@@ -245,14 +242,19 @@ def train_gru(
         batches = (
             recurrent_batches(lengths, batch_size)
             if stateful
-            else ((batch, None) for batch in torch.randperm(len(inputs)).split(batch_size))
+            else ((batch, None) for batch in torch.randperm(len(store)).split(batch_size))
         )
         for batch, lanes in batches:
             optimizer.zero_grad()
             carry = None if lanes is None or hidden is None else hidden[:, lanes].detach()
-            xb = inputs[batch].to(device, non_blocking=pin)
-            labels = targets[batch].to(device, non_blocking=pin)
-            mask = valid[batch].to(device, non_blocking=pin)
+            xb_cpu, labels_cpu, mask_cpu = store.fetch(batch)
+            if pin:
+                xb_cpu = xb_cpu.pin_memory()
+                labels_cpu = labels_cpu.pin_memory()
+                mask_cpu = mask_cpu.pin_memory()
+            xb = xb_cpu.to(device, non_blocking=pin)
+            labels = labels_cpu.to(device, non_blocking=pin)
+            mask = mask_cpu.to(device, non_blocking=pin)
             with torch.autocast("cuda") if amp else nullcontext():
                 logits, hidden = model(xb, carry)
                 if model.dependencies is not None:

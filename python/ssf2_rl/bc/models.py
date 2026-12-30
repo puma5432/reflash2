@@ -11,10 +11,16 @@ from .features import (
     BIT_NAMES,
     EMBED_DIM,
     GAMEPLAY_COLUMNS,
+    LEDGES,
+    LEGACY_MOVE_FEATURES,
+    MIRROR_STAGES,
+    MOVE_FEATURES,
     OBS_DIM,
     ReplayPairs,
     SETTING_NAMES,
     STATE_COUNT,
+    ledge_features,
+    mirror_replay,
 )
 
 
@@ -356,6 +362,131 @@ def sequence_windows(
             valid[row, :span] = True
             row += 1
     return inputs, targets, valid
+
+
+class LazyWindowStore:
+    """Compact float16 CPU sequence store that materializes float32 80-tick windows per mini-batch."""
+
+    def __init__(
+        self,
+        training: list[ReplayPairs],
+        *,
+        length: int = 80,
+        mirror: bool = False,
+        geometry: bool = False,
+        contexts: list[torch.Tensor] | None = None,
+        gameplay_only: bool = False,
+    ) -> None:
+        if not training:
+            raise ValueError("Expected at least one training sequence")
+        self.length = length
+        self.geometry = geometry
+        self.gameplay_only = gameplay_only
+        self.contexts = contexts
+        self.gameplay_mask = torch.from_numpy(GAMEPLAY_COLUMNS)
+
+        raw_x_dim = training[0][0].shape[1]
+        self.has_moves = raw_x_dim in (len(MOVE_FEATURES), len(LEGACY_MOVE_FEATURES))
+        prev_dim = training[0][2].shape[1]
+        out_full_dim = training[0][1].shape[1]
+        self.ctx_dim = 0 if contexts is None else contexts[0].numel()
+        self.obs_with_geo_dim = raw_x_dim + (8 if geometry else 0)
+        self.in_dim = self.obs_with_geo_dim + prev_dim + self.ctx_dim
+        self.out_dim = int(GAMEPLAY_COLUMNS.sum()) if gameplay_only else out_full_dim
+
+        self.xs: list[torch.Tensor] = []
+        self.move_ids: list[torch.Tensor] | None = [] if self.has_moves else None
+        self.move_times: list[torch.Tensor] | None = [] if self.has_moves else None
+        self.ys: list[torch.Tensor] = []
+        self.prevs: list[np.ndarray] = []
+        self.stages: list[str] = []
+
+        # Pop from training in-place and store observations in float16 (preserving exact int32 motion IDs).
+        n_orig = len(training)
+        for _ in range(n_orig):
+            x, y, previous, stage = training.pop(0)
+            if geometry and stage not in LEDGES:
+                raise ValueError(f"No measured ledges for {stage}")
+            if self.has_moves:
+                assert self.move_ids is not None and self.move_times is not None
+                self.xs.append(x[:, :-6].to(torch.float16).contiguous())
+                self.move_ids.append(x[:, -6:-2].to(torch.int32).contiguous())
+                self.move_times.append(x[:, -2:].to(torch.float16).contiguous())
+            else:
+                self.xs.append(x.to(torch.float16).contiguous())
+            y_bool = y if y.dtype == torch.bool else (y > 0.5)
+            self.ys.append(y_bool.contiguous())
+            self.prevs.append(np.ascontiguousarray(previous, dtype=bool))
+            self.stages.append(stage)
+
+        entries: list[tuple[int, int, bool]] = [(idx, idx, False) for idx in range(n_orig)]
+        self.mirrored_count = 0
+        if mirror:
+            extra = [idx for idx, st in enumerate(self.stages) if st in MIRROR_STAGES]
+            if not extra:
+                raise ValueError("No training replay supports mirroring")
+            self.mirrored_count = len(extra)
+            for offset, base_idx in enumerate(extra):
+                ctx_idx = n_orig + offset if contexts is not None and len(contexts) > n_orig else base_idx
+                entries.append((base_idx, ctx_idx, True))
+
+        self.seq_count = len(entries)
+        self.lengths: list[int] = []
+        rows: list[tuple[int, int, int, int, int]] = []
+        for base_idx, ctx_idx, is_mir in entries:
+            seq_len = len(self.xs[base_idx])
+            win_count = (seq_len + length - 1) // length
+            self.lengths.append(win_count)
+            for start in range(0, seq_len, length):
+                span = min(length, seq_len - start)
+                rows.append((base_idx, ctx_idx, start, span, int(is_mir)))
+        self.table = np.asarray(rows, dtype=np.int32)
+        self.total_pairs = int(self.table[:, 3].sum())
+
+    def __len__(self) -> int:
+        return len(self.table)
+
+    def fetch(self, batch: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        indices = batch.tolist()
+        bsz = len(indices)
+        xb = torch.zeros((bsz, self.length, self.in_dim), dtype=torch.float32)
+        yb = torch.zeros((bsz, self.length, self.out_dim), dtype=torch.float32)
+        valid = torch.zeros((bsz, self.length), dtype=torch.bool)
+        obs_end = self.obs_with_geo_dim
+
+        for out_row, win_idx in enumerate(indices):
+            base_idx, ctx_idx, start, span, is_mir = self.table[win_idx]
+            end = int(start + span)
+            stage = self.stages[base_idx]
+            cx = self.xs[base_idx][start:end].to(torch.float32)
+            if self.has_moves:
+                assert self.move_ids is not None and self.move_times is not None
+                cx = torch.cat(
+                    (
+                        cx,
+                        self.move_ids[base_idx][start:end].to(torch.float32),
+                        self.move_times[base_idx][start:end].to(torch.float32),
+                    ),
+                    dim=-1,
+                )
+            cy_bool = self.ys[base_idx][start:end]
+            cprev = self.prevs[base_idx][start:end]
+            if is_mir:
+                cx, cy_f, cprev, _ = mirror_replay((cx, cy_bool.float(), cprev, stage))
+                cy_out = cy_f[:, self.gameplay_mask] if self.gameplay_only else cy_f
+            else:
+                cy_sel = cy_bool[:, self.gameplay_mask] if self.gameplay_only else cy_bool
+                cy_out = cy_sel.float()
+            if self.geometry:
+                cx = torch.cat((cx, ledge_features(cx, stage)), dim=-1)
+            prev_end = obs_end + cprev.shape[1]
+            xb[out_row, :span, :obs_end] = cx
+            xb[out_row, :span, obs_end:prev_end] = torch.from_numpy(cprev).float()
+            if self.contexts is not None:
+                xb[out_row, :span, prev_end:] = self.contexts[ctx_idx]
+            yb[out_row, :span] = cy_out
+            valid[out_row, :span] = True
+        return xb, yb, valid
 
 
 def recurrent_batches(lengths: list[int], batch_size: int = 32):

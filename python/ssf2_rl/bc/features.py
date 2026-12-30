@@ -577,7 +577,10 @@ def _fold_legacy_shield2(y: np.ndarray, previous: np.ndarray) -> tuple[np.ndarra
         return y, previous
     assert _LEGACY_SHIELD2_COL == len(BITS)
     merged_y = y[:, :len(BITS)].copy()
-    merged_y[:, _SHIELD_COL] = np.maximum(merged_y[:, _SHIELD_COL], y[:, _LEGACY_SHIELD2_COL])
+    if merged_y.dtype == np.bool_:
+        merged_y[:, _SHIELD_COL] |= y[:, _LEGACY_SHIELD2_COL]
+    else:
+        merged_y[:, _SHIELD_COL] = np.maximum(merged_y[:, _SHIELD_COL], y[:, _LEGACY_SHIELD2_COL])
     merged_prev = previous[:, :len(BITS)].copy()
     merged_prev[:, _SHIELD_COL] |= previous[:, _LEGACY_SHIELD2_COL]
     return merged_y, merged_prev
@@ -590,6 +593,7 @@ def load_capture(
     embed_states: bool = False,
     motion: list[str] | None = None,
     unclipped: bool | None = None,
+    compact: bool = False,
 ) -> ReplayPairs:
     try:
         with np.load(path, allow_pickle=False) as data:
@@ -612,11 +616,11 @@ def load_capture(
                 or y.shape[0] != n
                 or y.shape[1] not in valid_y_widths
                 or previous.shape != y.shape
-                or x.dtype != np.float32
-                or y.dtype != np.float32
+                or x.dtype not in (np.float32, np.float16)
+                or y.dtype not in (np.float32, np.bool_)
                 or previous.dtype != np.bool_
                 or not np.isfinite(x).all()
-                or not np.all((y == 0) | (y == 1))
+                or (y.dtype != np.bool_ and not np.all((y == 0) | (y == 1)))
                 or not isinstance(stage, str)
                 or stage != replay.match_settings.stage
             ):
@@ -645,21 +649,36 @@ def load_capture(
             y, previous = _fold_legacy_shield2(y, previous)
             is_unclipped = ("-unclipped" in path.parent.name) if unclipped is None else unclipped
             if is_unclipped:
-                x = x.copy()
+                x = x.astype(np.float32, copy=True)
                 unclip_relative_columns(x)
+            if compact and motion is None:
+                x_out = torch.from_numpy(x.astype(np.float16, copy=False))
+                y_out = torch.from_numpy(y > 0.5 if y.dtype != np.bool_ else y)
+                return x_out, y_out, previous, stage
+            x_f32 = x.astype(np.float32, copy=False)
+            y_f32 = y.astype(np.float32, copy=False)
     except (OSError, EOFError, BadZipFile, KeyError, ValueError, TypeError) as exc:
         raise ValueError(f"{path}: invalid replay cache; remove it and recapture ({exc})") from exc
-    return torch.from_numpy(x), torch.from_numpy(y), previous, stage
+    return torch.from_numpy(x_f32), torch.from_numpy(y_f32), previous, stage
 
 
 def save_capture(path: Path, pairs: ReplayPairs, *, motion: list[str] | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     x, y, previous, stage = pairs
+    y_np = y.numpy()
+    y_bool = y_np if y_np.dtype == np.bool_ else (y_np > 0.5)
     with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as temp:
         pending = Path(temp.name)
         try:
             extra = {"motion": np.asarray(motion)} if motion is not None else {}
-            np.savez(temp, x=x.numpy(), y=y.numpy(), previous=previous, stage=stage, **extra)
+            np.savez_compressed(
+                temp,
+                x=x.numpy().astype(np.float32, copy=False),
+                y=y_bool,
+                previous=previous,
+                stage=stage,
+                **extra,
+            )
             temp.close()
             pending.replace(path)
         finally:
