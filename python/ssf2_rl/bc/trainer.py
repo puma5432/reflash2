@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
+from queue import Empty, Full, Queue
+from threading import Event, Thread
 from time import perf_counter
 
 import numpy as np
@@ -318,33 +320,92 @@ def train_gru(
           f"{count:,} pairs from {seq_count} sequences")
 
     pad_batch = batch_size if device.type == "mps" else None
+    use_prefetch = device.type in ("cuda", "mps")
+
+    def _iter_prepared_batches(plan: list[tuple[torch.Tensor, list[int] | None]]):
+        if not use_prefetch or len(plan) <= 1:
+            for batch, lanes in plan:
+                yield store.fetch_raw(batch, pad_to=pad_batch, pin=pin), lanes
+            return
+
+        q: Queue[object] = Queue(maxsize=2)
+        stop_evt = Event()
+        sentinel = object()
+
+        def _producer() -> None:
+            try:
+                for batch, lanes in plan:
+                    if stop_evt.is_set():
+                        return
+                    raw = store.fetch_raw(batch, pad_to=pad_batch, pin=pin)
+                    while not stop_evt.is_set():
+                        try:
+                            q.put((raw, lanes), timeout=0.05)
+                            break
+                        except Full:
+                            continue
+            except BaseException as exc:
+                while not stop_evt.is_set():
+                    try:
+                        q.put(exc, timeout=0.05)
+                        break
+                    except Full:
+                        continue
+            finally:
+                while not stop_evt.is_set():
+                    try:
+                        q.put(sentinel, timeout=0.05)
+                        break
+                    except Full:
+                        continue
+
+        worker = Thread(target=_producer, daemon=True, name="ssf2-bc-prefetch")
+        worker.start()
+        try:
+            while True:
+                item = q.get()
+                if item is sentinel:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+                yield item  # type: ignore[misc]
+        finally:
+            stop_evt.set()
+            while True:
+                try:
+                    q.get_nowait()
+                except Empty:
+                    break
+            worker.join(timeout=1.0)
 
     def train_epoch() -> float:
         model.train()
         total = torch.zeros((), device=device)
         hidden = None
-        batches = (
-            recurrent_batches(lengths, batch_size)
+        plan = (
+            list(recurrent_batches(lengths, batch_size))
             if stateful
-            else ((batch, None) for batch in torch.randperm(len(store)).split(batch_size))
+            else [(batch, None) for batch in torch.randperm(len(store)).split(batch_size)]
         )
-        for batch, lanes in batches:
+        for raw_pack, lanes in _iter_prepared_batches(plan):
             optimizer.zero_grad(set_to_none=True)
-            xb_cpu, labels_cpu, mask_cpu = store.fetch(batch, pad_to=pad_batch)
+            xb, labels, mask = store.transform_batch(raw_pack, device=device, non_blocking=pin)
+            bsz = xb.shape[0]
             if lanes is None or hidden is None:
                 carry = None
-            elif xb_cpu.shape[0] == len(lanes):
-                carry = hidden[:, lanes].detach()
+            elif len(lanes) == hidden.shape[1] == bsz and all(src in (idx, -1) for idx, src in enumerate(lanes)):
+                carry = hidden.detach()
+                reset_cols = [idx for idx, src in enumerate(lanes) if src < 0]
+                if reset_cols:
+                    carry = carry.clone()
+                    carry[:, reset_cols] = 0
             else:
-                carry = hidden.new_zeros((hidden.shape[0], xb_cpu.shape[0], hidden.shape[2]))
-                carry[:, : len(lanes)] = hidden[:, lanes].detach()
-            if pin:
-                xb_cpu = xb_cpu.pin_memory()
-                labels_cpu = labels_cpu.pin_memory()
-                mask_cpu = mask_cpu.pin_memory()
-            xb = xb_cpu.to(device, non_blocking=pin)
-            labels = labels_cpu.to(device, non_blocking=pin)
-            mask = mask_cpu.to(device, non_blocking=pin)
+                carry = hidden.new_zeros((hidden.shape[0], bsz, hidden.shape[2]))
+                valid_pairs = [(dst, src) for dst, src in enumerate(lanes) if src >= 0]
+                if valid_pairs:
+                    dst_idx = [p[0] for p in valid_pairs]
+                    src_idx = [p[1] for p in valid_pairs]
+                    carry[:, dst_idx] = hidden[:, src_idx].detach()
             with torch.autocast("cuda") if amp else nullcontext():
                 logits, hidden = model(xb, carry)
                 if model.dependencies is not None:

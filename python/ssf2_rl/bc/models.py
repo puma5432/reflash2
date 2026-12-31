@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+
 import numpy as np
 import torch
 from torch import nn
@@ -10,6 +12,7 @@ from .features import (
     BITS,
     BIT_NAMES,
     EMBED_DIM,
+    FEATURE_NAMES,
     GAMEPLAY_COLUMNS,
     LEDGES,
     LEGACY_MOVE_FEATURES,
@@ -21,11 +24,29 @@ from .features import (
     ReplayPairs,
     SETTING_NAMES,
     STATE_COUNT,
-    ledge_features,
-    mirror_replay,
-    platform_features,
+    stage_ledges,
+    stage_platforms,
 )
 from .shards import ShardReader
+
+_ME_X = FEATURE_NAMES.index("me_x")
+_ME_Y = FEATURE_NAMES.index("me_y")
+_OPP_X = FEATURE_NAMES.index("opp_x")
+_OPP_Y = FEATURE_NAMES.index("opp_y")
+_REL_DX = FEATURE_NAMES.index("rel_dx")
+_FACING_ALIGN = FEATURE_NAMES.index("facing_align")
+_MIRROR_NEG_BASE_COLS = [
+    FEATURE_NAMES.index(name)
+    for name in ("me_nxs", "me_facing", "opp_nxs", "opp_facing", "rel_dx")
+]
+_MIRROR_PROJ_COLS = [
+    FEATURE_NAMES.index(name)
+    for name in ("opp_proj_dx", "opp_proj_vx", "me_proj_dx", "me_proj_vx")
+]
+_BUTTON_SWAPS = {"LEFT": "RIGHT", "RIGHT": "LEFT", "C_LEFT": "C_RIGHT", "C_RIGHT": "C_LEFT"}
+_BIT_NAME_LIST = [BIT_NAMES[b] for b in BITS]
+_MIRROR_BUTTON_ORDER = [_BIT_NAME_LIST.index(_BUTTON_SWAPS.get(n, n)) for n in _BIT_NAME_LIST]
+_MAX_PLATFORMS = max(len(segs) for segs in PLATFORMS.values())
 
 
 def make_model(output_dim: int = len(BITS), input_dim: int = OBS_DIM) -> nn.Sequential:
@@ -481,12 +502,40 @@ class LazyWindowStore:
             base_versions = versions[:n_orig] if versions is not None else [None] * n_orig
 
         self.versions: list[str | None] = list(base_versions)
+        self.raw_x_dim = raw_x_dim
+        self.prev_dim = prev_dim
+        self.out_full_dim = out_full_dim
         self.ctx_dim = 0 if contexts is None else contexts[0].numel()
         self.obs_with_geo_dim = (
             raw_x_dim + (8 if geometry else 0) + (PLATFORM_DIM if platforms else 0)
         )
         self.in_dim = self.obs_with_geo_dim + prev_dim + self.ctx_dim
         self.out_dim = int(GAMEPLAY_COLUMNS.sum()) if gameplay_only else out_full_dim
+
+        # Precompute per-sequence stage ledge & platform lookup tables (already scaled by 1/400)
+        # so fetch/transform_batch execute one vectorized tensor op per batch instead of B Python calls.
+        lrh_rows = [
+            stage_ledges(st, ver) if st in LEDGES else (0.0, 0.0, 0.0)
+            for st, ver in zip(self.stages, self.versions)
+        ]
+        self.seq_lrh = torch.tensor(lrh_rows, dtype=torch.float32) / 400.0
+        plat_buf = np.full((n_orig, _MAX_PLATFORMS, 3), 1e6, dtype=np.float32)
+        has_plat_buf = np.zeros((n_orig,), dtype=bool)
+        for idx, (st, ver) in enumerate(zip(self.stages, self.versions)):
+            if st in PLATFORMS:
+                segs = stage_platforms(st, ver)
+                if segs:
+                    has_plat_buf[idx] = True
+                    plat_buf[idx, : len(segs)] = np.asarray(segs, dtype=np.float32) / 400.0
+        self.seq_plat_segs = torch.from_numpy(plat_buf)
+        self.seq_has_plat = torch.from_numpy(has_plat_buf)
+        self.contexts_mat = torch.stack(contexts) if contexts is not None else None
+        self._mirror_neg_cols = (
+            [*_MIRROR_NEG_BASE_COLS, *_MIRROR_PROJ_COLS]
+            if raw_x_dim >= OBS_DIM
+            else list(_MIRROR_NEG_BASE_COLS)
+        )
+        self._dev_tables: dict[torch.device, dict[str, torch.Tensor | None]] = {}
 
         entries: list[tuple[int, int, bool]] = [(idx, idx, False) for idx in range(n_orig)]
         self.mirrored_count = 0
@@ -515,69 +564,206 @@ class LazyWindowStore:
     def __len__(self) -> int:
         return len(self.table)
 
+    def _tables_for(self, device: torch.device) -> dict[str, torch.Tensor | None]:
+        cached = self._dev_tables.get(device)
+        if cached is not None:
+            return cached
+        tables: dict[str, torch.Tensor | None] = {
+            "lrh": self.seq_lrh.to(device),
+            "plat_segs": self.seq_plat_segs.to(device),
+            "has_plat": self.seq_has_plat.to(device),
+            "gameplay_mask": self.gameplay_mask.to(device),
+            "neg_cols": torch.tensor(self._mirror_neg_cols, dtype=torch.long, device=device),
+            "mirror_order": torch.tensor(_MIRROR_BUTTON_ORDER, dtype=torch.long, device=device),
+            "contexts": self.contexts_mat.to(device) if self.contexts_mat is not None else None,
+        }
+        self._dev_tables[device] = tables
+        return tables
+
+    def fetch_raw(
+        self,
+        batch: torch.Tensor,
+        *,
+        pad_to: int | None = None,
+        pin: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Gather compact raw slices on CPU without per-row geometry or mirroring loops."""
+        indices = batch.tolist()
+        bsz = max(len(indices), pad_to or 0)
+        raw_x = torch.zeros((bsz, self.length, self.raw_x_dim), dtype=torch.float32)
+        raw_y = torch.zeros((bsz, self.length, self.out_full_dim), dtype=torch.float32)
+        raw_prev = torch.zeros((bsz, self.length, self.prev_dim), dtype=torch.float32)
+        valid = torch.zeros((bsz, self.length), dtype=torch.bool)
+        base_ids = torch.zeros((bsz,), dtype=torch.long)
+        ctx_ids = torch.zeros((bsz,), dtype=torch.long)
+        mir_mask = torch.zeros((bsz,), dtype=torch.bool)
+
+        move_split = self.raw_x_dim - 6
+        for out_row, win_idx in enumerate(indices):
+            base_idx, ctx_idx, start, span, is_mir = self.table[win_idx]
+            end = int(start + span)
+            if self.shard is not None:
+                cx, cy_bool, cprev = self.shard.slice_window(base_idx, start, end)
+                raw_x[out_row, :span] = cx
+            else:
+                if self.has_moves:
+                    assert self.move_ids is not None and self.move_times is not None
+                    raw_x[out_row, :span, :move_split] = self.xs[base_idx][start:end]
+                    raw_x[out_row, :span, move_split : move_split + 4] = self.move_ids[base_idx][start:end]
+                    raw_x[out_row, :span, move_split + 4 :] = self.move_times[base_idx][start:end]
+                else:
+                    raw_x[out_row, :span] = self.xs[base_idx][start:end]
+                cy_bool = self.ys[base_idx][start:end]
+                cprev = self.prevs[base_idx][start:end]
+            raw_y[out_row, :span] = cy_bool
+            raw_prev[out_row, :span] = torch.from_numpy(cprev)
+            valid[out_row, :span] = True
+            base_ids[out_row] = int(base_idx)
+            ctx_ids[out_row] = int(ctx_idx)
+            mir_mask[out_row] = bool(is_mir)
+
+        if pin:
+            raw_x = raw_x.pin_memory()
+            raw_y = raw_y.pin_memory()
+            raw_prev = raw_prev.pin_memory()
+            valid = valid.pin_memory()
+            base_ids = base_ids.pin_memory()
+            ctx_ids = ctx_ids.pin_memory()
+            mir_mask = mir_mask.pin_memory()
+        return raw_x, raw_y, raw_prev, valid, base_ids, ctx_ids, mir_mask
+
+    def transform_batch(
+        self,
+        raw_pack: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        device: torch.device = torch.device("cpu"),
+        non_blocking: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Vectorized batch-level mirroring, ledge geometry, platform geometry, and context assembly."""
+        raw_x, raw_y, raw_prev, valid, base_ids, ctx_ids, mir_mask = (
+            t.to(device, non_blocking=non_blocking) if t.device != device else t
+            for t in raw_pack
+        )
+        tables = self._tables_for(device)
+        lrh = tables["lrh"]
+        assert lrh is not None
+        neg_cols = tables["neg_cols"]
+        mirror_order = tables["mirror_order"]
+        gameplay_mask = tables["gameplay_mask"]
+        assert neg_cols is not None and mirror_order is not None and gameplay_mask is not None
+
+        if bool(mir_mask.any()):
+            mx = raw_x[mir_mask]
+            l_plus_r = (lrh[base_ids[mir_mask], 0] + lrh[base_ids[mir_mask], 1]).unsqueeze(1)
+            zero_dx = mx[:, :, _REL_DX] == 0
+            mx[:, :, _ME_X] = l_plus_r - mx[:, :, _ME_X]
+            mx[:, :, _OPP_X] = l_plus_r - mx[:, :, _OPP_X]
+            mx[:, :, neg_cols] = -mx[:, :, neg_cols]
+            fa = mx[:, :, _FACING_ALIGN]
+            mx[:, :, _FACING_ALIGN] = torch.where(zero_dx, -fa, fa)
+            raw_x[mir_mask] = mx
+            if self.out_full_dim == len(BITS):
+                raw_y[mir_mask] = raw_y[mir_mask].index_select(-1, mirror_order)
+            if self.prev_dim == len(BITS):
+                raw_prev[mir_mask] = raw_prev[mir_mask].index_select(-1, mirror_order)
+
+        yb = raw_y.index_select(-1, gameplay_mask.nonzero().flatten()) if self.gameplay_only else raw_y
+
+        parts: list[torch.Tensor] = [raw_x]
+        if self.geometry:
+            b_lrh = lrh[base_ids]
+            left = b_lrh[:, 0:1]
+            right = b_lrh[:, 1:2]
+            height = b_lrh[:, 2:3]
+            geo_cols: list[torch.Tensor] = []
+            for x_col, y_col in ((_ME_X, _ME_Y), (_OPP_X, _OPP_Y)):
+                px = raw_x[:, :, x_col]
+                py = raw_x[:, :, y_col]
+                dl = px - left
+                dr = right - px
+                dy = height - py
+                outside = ((dl < 0) | (dr < 0)).to(raw_x.dtype)
+                geo_cols.extend((dl, dr, dy, outside))
+            parts.append(torch.stack(geo_cols, dim=-1))
+
+        if self.platforms:
+            plat_segs = tables["plat_segs"]
+            has_plat = tables["has_plat"]
+            assert plat_segs is not None and has_plat is not None
+            b_segs = plat_segs[base_ids]
+            b_has = has_plat[base_ids].unsqueeze(1)
+            b_has_f = b_has.to(raw_x.dtype).expand(-1, self.length)
+            xl = b_segs[:, None, :, 0].expand(-1, self.length, -1)
+            xr = b_segs[:, None, :, 1].expand(-1, self.length, -1)
+            yp = b_segs[:, None, :, 2].expand(-1, self.length, -1)
+            plat_cols: list[torch.Tensor] = []
+            for x_col, y_col in ((_ME_X, _ME_Y), (_OPP_X, _OPP_Y)):
+                px = raw_x[:, :, x_col]
+                py = raw_x[:, :, y_col]
+                px_u = px.unsqueeze(-1)
+                py_u = py.unsqueeze(-1)
+                clamped = torch.minimum(torch.maximum(px_u, xl), xr)
+                dist2 = (clamped - px_u).square() + (yp - py_u).square()
+                best = dist2.argmin(dim=-1, keepdim=True)
+                best_xl = torch.gather(xl, -1, best).squeeze(-1)
+                best_xr = torch.gather(xr, -1, best).squeeze(-1)
+                best_yp = torch.gather(yp, -1, best).squeeze(-1)
+                dl = (px - best_xl) * b_has_f
+                dr = (best_xr - px) * b_has_f
+                dy = (best_yp - py) * b_has_f
+                aligned = (((px - best_xl) >= 0) & ((best_xr - px) >= 0) & b_has).to(raw_x.dtype)
+                plat_cols.extend((b_has_f, dl, dr, dy, aligned))
+            parts.append(torch.stack(plat_cols, dim=-1))
+
+        parts.append(raw_prev)
+        ctx_mat = tables["contexts"]
+        if ctx_mat is not None:
+            parts.append(ctx_mat[ctx_ids].unsqueeze(1).expand(-1, self.length, -1))
+
+        xb = torch.cat(parts, dim=-1) if len(parts) > 1 else parts[0]
+        inv = ~valid.unsqueeze(-1)
+        xb.masked_fill_(inv, 0.0)
+        yb.masked_fill_(inv, 0.0)
+        return xb, yb, valid
+
     def fetch(
         self,
         batch: torch.Tensor,
         *,
         pad_to: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        indices = batch.tolist()
-        bsz = max(len(indices), pad_to or 0)
-        xb = torch.zeros((bsz, self.length, self.in_dim), dtype=torch.float32)
-        yb = torch.zeros((bsz, self.length, self.out_dim), dtype=torch.float32)
-        valid = torch.zeros((bsz, self.length), dtype=torch.bool)
-        obs_end = self.obs_with_geo_dim
-
-        for out_row, win_idx in enumerate(indices):
-            base_idx, ctx_idx, start, span, is_mir = self.table[win_idx]
-            end = int(start + span)
-            stage = self.stages[base_idx]
-            ver = self.versions[base_idx]
-            if self.shard is not None:
-                cx, cy_bool, cprev = self.shard.slice_window(base_idx, start, end)
-            else:
-                cx = self.xs[base_idx][start:end].to(torch.float32)
-                if self.has_moves:
-                    assert self.move_ids is not None and self.move_times is not None
-                    cx = torch.cat(
-                        (
-                            cx,
-                            self.move_ids[base_idx][start:end].to(torch.float32),
-                            self.move_times[base_idx][start:end].to(torch.float32),
-                        ),
-                        dim=-1,
-                    )
-                cy_bool = self.ys[base_idx][start:end]
-                cprev = self.prevs[base_idx][start:end]
-            if is_mir:
-                cx, cy_f, cprev, _ = mirror_replay((cx, cy_bool.float(), cprev, stage), ver)
-                cy_out = cy_f[:, self.gameplay_mask] if self.gameplay_only else cy_f
-            else:
-                cy_sel = cy_bool[:, self.gameplay_mask] if self.gameplay_only else cy_bool
-                cy_out = cy_sel.float()
-            if self.geometry:
-                cx = torch.cat((cx, ledge_features(cx, stage, ver)), dim=-1)
-            if self.platforms:
-                cx = torch.cat((cx, platform_features(cx, stage, ver)), dim=-1)
-            prev_end = obs_end + cprev.shape[1]
-            xb[out_row, :span, :obs_end] = cx
-            xb[out_row, :span, obs_end:prev_end] = torch.from_numpy(cprev).float()
-            if self.contexts is not None:
-                xb[out_row, :span, prev_end:] = self.contexts[ctx_idx]
-            yb[out_row, :span] = cy_out
-            valid[out_row, :span] = True
-        return xb, yb, valid
+        raw = self.fetch_raw(batch, pad_to=pad_to, pin=False)
+        return self.transform_batch(raw, device=torch.device("cpu"))
 
 
 def recurrent_batches(lengths: list[int], batch_size: int = 32):
-    """Yield ordered window indices and the corresponding lanes from the last batch."""
+    """Stream-pack ordered window indices across ``batch_size`` lanes (``lanes[r] == -1`` resets lane ``r``)."""
+    if not lengths:
+        return
     starts = np.cumsum([0, *lengths])
-    for group in torch.randperm(len(lengths)).split(batch_size):
-        active = group.tolist()
-        step = 0
-        lanes = None
-        while active:
-            yield torch.tensor([starts[i] + step for i in active]), lanes
-            step += 1
-            lanes = [j for j, i in enumerate(active) if step < lengths[i]]
-            active = [active[j] for j in lanes]
+    order = torch.randperm(len(lengths)).tolist()
+    active_seq = list(order[:batch_size])
+    queue = deque(order[batch_size:])
+    active_step = [0] * len(active_seq)
+    lanes: list[int] | None = None
+
+    while active_seq:
+        yield (
+            torch.tensor([int(starts[s]) + step for s, step in zip(active_seq, active_step)], dtype=torch.long),
+            lanes,
+        )
+        next_seq: list[int] = []
+        next_step: list[int] = []
+        next_lanes: list[int] = []
+        for prev_lane, (seq_id, step) in enumerate(zip(active_seq, active_step)):
+            if step + 1 < lengths[seq_id]:
+                next_seq.append(seq_id)
+                next_step.append(step + 1)
+                next_lanes.append(prev_lane)
+            elif queue:
+                next_seq.append(queue.popleft())
+                next_step.append(0)
+                next_lanes.append(-1)
+        active_seq = next_seq
+        active_step = next_step
+        lanes = next_lanes

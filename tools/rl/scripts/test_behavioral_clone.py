@@ -1399,4 +1399,127 @@ def test_model_registry_registration_selectors_and_bot_appearance(tmp_path):
     assert bot_override.costume == 4 and bot_override.tag == "CUSTOM"
 
 
+def test_stream_packed_recurrent_batches_and_vectorized_transform_batch(tmp_path, monkeypatch):
+    from ssf2_rl.bc import LazyWindowStore
+
+    # 1) Stream-packed recurrent_batches: 8 sequences of varying window counts across 3 lanes.
+    lengths = [1, 4, 2, 5, 1, 3, 2, 3]
+    torch.manual_seed(7)
+    batches = list(bc.recurrent_batches(lengths, batch_size=3))
+    seen = [int(w) for b, _ in batches for w in b.tolist()]
+    assert sorted(seen) == list(range(sum(lengths)))
+    # Early batches stay 100% packed at width 3 while queue has sequences; -1 marks lane refills.
+    assert [len(b) for b, _ in batches[:5]] == [3, 3, 3, 3, 3]
+    assert any(lanes is not None and -1 in lanes for _, lanes in batches)
+
+    # 2) Verify carry is zeroed on -1 refill lanes and preserved on continuing lanes in train_gru.
+    g = torch.Generator().manual_seed(42)
+    observed_carries: list[tuple[list[int] | None, torch.Tensor | None, torch.Tensor]] = []
+    orig_forward = bc.GRUPolicy.forward
+
+    def trace_forward(self, inputs, hidden=None):
+        out, nxt = orig_forward(self, inputs, hidden)
+        if self.training:
+            observed_carries.append((None, None if hidden is None else hidden.detach().clone(), nxt.detach().clone()))
+        return out, nxt
+
+    monkeypatch.setattr(bc.GRUPolicy, "forward", trace_forward)
+
+    def make_move_seq(n: int, stage: str) -> tuple[torch.Tensor, torch.Tensor, np.ndarray, str]:
+        x = torch.randn((n, len(bc.MOVE_FEATURES)), generator=g)
+        x[:, bc.OBS_DIM : bc.OBS_DIM + 2] = torch.randint(0, 15, (n, 2), generator=g).float()
+        x[:, -6:-2] = torch.randint(1, 4, (n, 4), generator=g).float()
+        x[:, -2:] = torch.rand((n, 2), generator=g)
+        y = (torch.rand((n, len(bc.BITS)), generator=g) > 0.8).float()
+        y[:, ~bc.GAMEPLAY_COLUMNS] = 0.0
+        prev = np.zeros((n, len(bc.BITS)), dtype=bool)
+        return x, y, prev, stage
+
+    seqs = [
+        make_move_seq(60, "battlefield"),
+        make_move_seq(170, "finaldestination"),
+        make_move_seq(90, "draculascastle"),
+        make_move_seq(80, "draculascastle"),
+    ]
+    versions = ["1.4.0.1", "1.3.1.2", "1.4.0.1", "hayven-1.6"]
+
+    # Verify vectorized LazyWindowStore matches row-by-row reference with moves + platforms + versioned ledges!
+    store = LazyWindowStore(
+        [(x.clone(), y.clone(), pr.copy(), st) for x, y, pr, st in seqs],
+        length=80,
+        mirror=True,
+        geometry=True,
+        platforms=True,
+        versions=versions,
+        gameplay_only=True,
+    )
+    bx, by, bvalid = store.fetch(torch.arange(len(store)))
+    for row_idx in range(len(store)):
+        base_idx, _, start, span, is_mir = store.table[row_idx]
+        ox, oy, opr, ost = seqs[base_idx]
+        ver = versions[base_idx]
+        sub_x, sub_y, sub_pr = ox[start : start + span].to(torch.float16).to(torch.float32), oy[start : start + span], opr[start : start + span]
+        sub_x[:, -6:-2] = ox[start : start + span, -6:-2]
+        if is_mir:
+            sub_x, sub_y, sub_pr, _ = bc.mirror_replay((sub_x, sub_y, sub_pr, ost), ver)
+        ref = torch.cat(
+            (
+                sub_x,
+                bc.ledge_features(sub_x, ost, ver),
+                bc.platform_features(sub_x, ost, ver),
+                torch.from_numpy(sub_pr).float(),
+            ),
+            dim=-1,
+        )
+        torch.testing.assert_close(bx[row_idx, :span], ref, rtol=1e-4, atol=1e-4)
+        assert not bx[row_idx, span:].any()
+
+    recorded_plan: list[tuple[torch.Tensor, list[int] | None]] = []
+    orig_rb = bc.recurrent_batches
+
+    def capture_rb(lengths_arg, batch_size_arg=32):
+        items = list(orig_rb(lengths_arg, batch_size_arg))
+        recorded_plan.extend(items)
+        return iter(items)
+
+    monkeypatch.setattr("ssf2_rl.bc.trainer.recurrent_batches", capture_rb)
+    bc.train_gru(
+        [(x.clone(), y.clone(), pr.copy(), st) for x, y, pr, st in seqs],
+        make_move_seq(50, "battlefield"),
+        ["a", "b", "c", "d"],
+        "h",
+        tmp_path / "packed.pt",
+        1,
+        opponents=["fox", "falco", "marth", "peach"],
+        versions=versions,
+        holdout_version="1.4.0.1",
+        version_context=True,
+        mirror=True,
+        geometry=True,
+        platforms=True,
+        fixed_settings=True,
+        stateful=True,
+        tx_like=True,
+        lstm_head=True,
+        motion_vocab={"": 1, "fair": 2, "bair": 3},
+        hidden_size=16,
+        layers=1,
+        batch_size=2,
+        device=torch.device("cpu"),
+    )
+    assert len(observed_carries) == len(recorded_plan)
+    for step_i in range(1, len(recorded_plan)):
+        _, lanes = recorded_plan[step_i]
+        assert lanes is not None
+        prev_final = observed_carries[step_i - 1][2]
+        cur_in_hidden = observed_carries[step_i][1]
+        assert cur_in_hidden is not None
+        for dst, src in enumerate(lanes):
+            if src == -1:
+                assert torch.count_nonzero(cur_in_hidden[:, dst]) == 0
+            else:
+                torch.testing.assert_close(cur_in_hidden[:, dst], prev_final[:, src])
+
+
+
 
