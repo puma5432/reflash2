@@ -143,6 +143,73 @@ LEDGES = {
     "draculascastle": (-277.75, 277.8, 0.15),
     "rainbowroute": (-15.6, 505.6, 233.95),
 }
+VERSION_LEDGES: dict[tuple[str, str], tuple[float, float, float]] = {
+    ("draculascastle", "1.3.1.2"): (-47.25, 528.95, 20.6),
+    ("draculascastle", "1.4.0.1"): (-47.25, 528.95, 20.6),
+    ("draculascastle", "hayven-1.6"): (-277.75, 277.8, 0.15),
+}
+
+# Static elevated platform segments (x_left, x_right, y_surface) in stage pixels (positive Y down).
+PLATFORM_DIM = 10
+PLATFORMS: dict[str, tuple[tuple[float, float, float], ...]] = {
+    "battlefield": (
+        (-189.2, -58.9, 43.8),
+        (61.5, 195.5, 43.8),
+        (-62.5, 67.1, -48.5),
+    ),
+    "battlefield2": (
+        (-189.7, -72.2, 43.4),
+        (68.5, 184.6, 43.4),
+        (-59.3, 54.2, -48.9),
+    ),
+    "finaldestination": (),
+    "waitingroom": (),
+    "pokemoncolosseum": (
+        (-216.5, -96.4, -424.2),
+        (38.4, 159.2, -424.2),
+    ),
+    "dreamland": (
+        (-23.9, 98.2, 44.5),
+        (322.9, 446.2, 44.5),
+        (127.9, 295.1, -23.1),
+    ),
+    "yoshisstory": (
+        (23.1, 155.4, 54.6),
+        (351.7, 485.7, 54.6),
+        (189.6, 320.2, -15.9),
+    ),
+    "smashville": (),
+    "towerofsalvation": (),
+    "warioware": (
+        (40.0, 171.1, 112.0),
+        (291.2, 422.6, 112.0),
+        (39.9, 127.6, 37.7),
+        (337.0, 423.7, 37.7),
+    ),
+    "draculascastle": (
+        (-266.2, -120.2, -78.5),
+        (-75.3, 80.4, -78.5),
+        (129.6, 265.6, -78.5),
+    ),
+    "rainbowroute": (
+        (59.2, 164.9, 89.3),
+        (327.7, 432.7, 89.3),
+        (187.4, 302.1, 152.1),
+    ),
+}
+VERSION_PLATFORMS: dict[tuple[str, str], tuple[tuple[float, float, float], ...]] = {
+    ("draculascastle", "1.3.1.2"): (
+        (-29.2, 112.2, -62.1),
+        (160.2, 309.9, -62.1),
+        (355.6, 501.0, -62.1),
+    ),
+    ("draculascastle", "1.4.0.1"): (
+        (-29.2, 112.2, -62.1),
+        (160.2, 309.9, -62.1),
+        (355.6, 501.0, -62.1),
+    ),
+    ("draculascastle", "hayven-1.6"): PLATFORMS["draculascastle"],
+}
 MIRROR_STAGES = {
     "battlefield",
     "battlefield2",
@@ -268,10 +335,24 @@ def unclip_positions(obs: np.ndarray, frame: dict, player_id: int) -> None:
     unclip_relative_columns(obs)
 
 
-def ledge_features(x: torch.Tensor, stage: str) -> torch.Tensor:
+def stage_ledges(stage: str, version: str | None = None) -> tuple[float, float, float]:
     if stage not in LEDGES:
         raise ValueError(f"No measured ledges for {stage}")
-    left, right, height = LEDGES[stage]
+    if version is not None and (stage, version) in VERSION_LEDGES:
+        return VERSION_LEDGES[(stage, version)]
+    return LEDGES[stage]
+
+
+def stage_platforms(stage: str, version: str | None = None) -> tuple[tuple[float, float, float], ...]:
+    if stage not in PLATFORMS:
+        raise ValueError(f"No measured platforms for {stage}")
+    if version is not None and (stage, version) in VERSION_PLATFORMS:
+        return VERSION_PLATFORMS[(stage, version)]
+    return PLATFORMS[stage]
+
+
+def ledge_features(x: torch.Tensor, stage: str, version: str | None = None) -> torch.Tensor:
+    left, right, height = stage_ledges(stage, version)
     values = []
     for prefix in ("me", "opp"):
         px = x[..., FEATURE_NAMES.index(prefix + "_x")]
@@ -281,12 +362,38 @@ def ledge_features(x: torch.Tensor, stage: str) -> torch.Tensor:
     return torch.stack(values, dim=-1)
 
 
-def mirror_replay(pairs: ReplayPairs) -> ReplayPairs:
+def platform_features(x: torch.Tensor, stage: str, version: str | None = None) -> torch.Tensor:
+    segs = stage_platforms(stage, version)
+    if not segs:
+        return torch.zeros((*x.shape[:-1], PLATFORM_DIM), dtype=x.dtype, device=x.device)
+    seg_t = torch.tensor(segs, dtype=x.dtype, device=x.device) / 400.0
+    xl, xr, yp = seg_t[:, 0], seg_t[:, 1], seg_t[:, 2]
+    values: list[torch.Tensor] = []
+    for prefix in ("me", "opp"):
+        px = x[..., FEATURE_NAMES.index(prefix + "_x")]
+        py = x[..., FEATURE_NAMES.index(prefix + "_y")]
+        px_u = px.unsqueeze(-1)
+        py_u = py.unsqueeze(-1)
+        clamped = torch.minimum(torch.maximum(px_u, xl), xr)
+        dist2 = (clamped - px_u).square() + (yp - py_u).square()
+        best = dist2.argmin(dim=-1)
+        best_xl = xl[best]
+        best_xr = xr[best]
+        best_yp = yp[best]
+        dl = px - best_xl
+        dr = best_xr - px
+        dy = best_yp - py
+        aligned = ((dl >= 0) & (dr >= 0)).to(x.dtype)
+        values.extend((torch.ones_like(px), dl, dr, dy, aligned))
+    return torch.stack(values, dim=-1)
+
+
+def mirror_replay(pairs: ReplayPairs, version: str | None = None) -> ReplayPairs:
     x, y, previous, stage = pairs
     if stage not in MIRROR_STAGES:
         raise ValueError(f"Mirroring not supported for {stage}")
     mirrored = x.clone()
-    left, right, _ = LEDGES[stage]
+    left, right, _ = stage_ledges(stage, version)
     for prefix in ("me", "opp"):
         col = FEATURE_NAMES.index(prefix + "_x")
         mirrored[:, col] = (left + right) / 400 - x[:, col]
@@ -329,6 +436,25 @@ def motion_ids(labels: list[str], vocab: dict[str, int], learn: bool) -> list[in
         vocab.setdefault(label, len(vocab) + 1) if learn else vocab.get(label, 0)
         for label in labels
     ]
+
+
+def fit_motion_vocab(
+    counts: dict[str, int],
+    max_vocab: int | None = None,
+) -> dict[str, int]:
+    """Build a motion vocabulary with ``'' -> 1`` and top-K most frequent labels ``2..K``."""
+    if max_vocab is not None and max_vocab < 2:
+        raise ValueError("max_motion_vocab must be at least 2 (absent '' plus at least one label)")
+    vocab: dict[str, int] = {"": 1}
+    ranked = sorted(
+        ((label, int(cnt)) for label, cnt in counts.items() if label and cnt > 0),
+        key=lambda item: (-item[1], item[0]),
+    )
+    if max_vocab is not None:
+        ranked = ranked[: max_vocab - 1]
+    for label, _ in ranked:
+        vocab[label] = len(vocab) + 1
+    return vocab
 
 
 def fighter_matches(
@@ -651,10 +777,12 @@ def load_capture(
             if is_unclipped:
                 x = x.astype(np.float32, copy=True)
                 unclip_relative_columns(x)
-            if compact and motion is None:
-                x_out = torch.from_numpy(x.astype(np.float16, copy=False))
+            if compact:
                 y_out = torch.from_numpy(y > 0.5 if y.dtype != np.bool_ else y)
-                return x_out, y_out, previous, stage
+                if motion is None:
+                    x_out = torch.from_numpy(x.astype(np.float16, copy=False))
+                    return x_out, y_out, previous, stage
+                return torch.from_numpy(x.astype(np.float32, copy=False)), y_out, previous, stage
             x_f32 = x.astype(np.float32, copy=False)
             y_f32 = y.astype(np.float32, copy=False)
     except (OSError, EOFError, BadZipFile, KeyError, ValueError, TypeError) as exc:
@@ -697,11 +825,13 @@ def match_features(
     stage: str,
     opponent: str,
     fighter: str = "marth",
+    version: str | None = None,
 ) -> torch.Tensor:
     return torch.tensor(
         [s == stage for s in vocab["stages"]]
         + [c == opponent for c in vocab["opponents"]]
-        + [c == fighter for c in vocab.get("fighters", [])],
+        + [c == fighter for c in vocab.get("fighters", [])]
+        + [v == version for v in vocab.get("versions", [])],
         dtype=torch.float32,
     )
 

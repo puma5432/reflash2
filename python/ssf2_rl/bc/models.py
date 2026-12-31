@@ -16,12 +16,16 @@ from .features import (
     MIRROR_STAGES,
     MOVE_FEATURES,
     OBS_DIM,
+    PLATFORMS,
+    PLATFORM_DIM,
     ReplayPairs,
     SETTING_NAMES,
     STATE_COUNT,
     ledge_features,
     mirror_replay,
+    platform_features,
 )
+from .shards import ShardReader
 
 
 def make_model(output_dim: int = len(BITS), input_dim: int = OBS_DIM) -> nn.Sequential:
@@ -245,26 +249,34 @@ class GRUPolicy(nn.Module):
         layers: int = 2,
         residual_head: bool = False,
         geometry: bool = False,
+        platforms: bool = False,
         tx_like: bool = False,
         lstm_head: bool = False,
+        embed_dim: int = EMBED_DIM,
         input_bits: np.ndarray = BITS,
         obs_dim: int = OBS_DIM,
     ) -> None:
         super().__init__()
         self.obs_dim = obs_dim
+        self.embed_dim = embed_dim
         self.hidden_size = hidden_size
         self.layers = layers
         self.input_bits_count = len(input_bits)
         self.gameplay_columns = np.asarray([BIT_NAMES[b] not in SETTING_NAMES for b in input_bits])
-        self.state_embedding = nn.Embedding(STATE_COUNT, EMBED_DIM) if embed_states else None
-        width = self.obs_dim + self.input_bits_count + (2 * EMBED_DIM if embed_states else 0)
+        self.state_embedding = nn.Embedding(STATE_COUNT, embed_dim) if embed_states else None
+        width = self.obs_dim + self.input_bits_count + (2 * embed_dim if embed_states else 0)
         self.motion_embedding = None
         if motion_size:
             if not embed_states:
                 raise ValueError("Motion embeddings require action states")
-            self.motion_embedding = nn.Embedding(motion_size, EMBED_DIM, padding_idx=0)
-            width += 4 * EMBED_DIM + 2
-        self.previous_start = width - self.input_bits_count + (8 if geometry else 0)
+            self.motion_embedding = nn.Embedding(motion_size, embed_dim, padding_idx=0)
+            width += 4 * embed_dim + 2
+        self.previous_start = (
+            width
+            - self.input_bits_count
+            + (8 if geometry else 0)
+            + (PLATFORM_DIM if platforms else 0)
+        )
         input_size = self.previous_start + self.input_bits_count + context_dim
         if tx_like:
             self.tx = TransformerLike(input_size, hidden_size, layers)
@@ -390,15 +402,17 @@ def sequence_windows(
 
 
 class LazyWindowStore:
-    """Compact float16 CPU sequence store that materializes float32 80-tick windows per mini-batch."""
+    """Compact float16 / mmap sequence store that materializes float32 80-tick windows per mini-batch."""
 
     def __init__(
         self,
-        training: list[ReplayPairs],
+        training: list[ReplayPairs] | ShardReader,
         *,
         length: int = 80,
         mirror: bool = False,
         geometry: bool = False,
+        platforms: bool = False,
+        versions: list[str | None] | None = None,
         contexts: list[torch.Tensor] | None = None,
         gameplay_only: bool = False,
     ) -> None:
@@ -406,43 +420,73 @@ class LazyWindowStore:
             raise ValueError("Expected at least one training sequence")
         self.length = length
         self.geometry = geometry
+        self.platforms = platforms
         self.gameplay_only = gameplay_only
         self.contexts = contexts
         self.gameplay_mask = torch.from_numpy(GAMEPLAY_COLUMNS)
 
-        raw_x_dim = training[0][0].shape[1]
-        self.has_moves = raw_x_dim in (len(MOVE_FEATURES), len(LEGACY_MOVE_FEATURES))
-        prev_dim = training[0][2].shape[1]
-        out_full_dim = training[0][1].shape[1]
+        if isinstance(training, ShardReader):
+            self.shard: ShardReader | None = training
+            n_orig = len(training)
+            raw_x_dim = training.raw_x_dim
+            self.has_moves = training.has_moves
+            prev_dim = training.prev_width
+            out_full_dim = training.bits_width
+            self.xs: list[torch.Tensor] = []
+            self.move_ids: list[torch.Tensor] | None = None
+            self.move_times: list[torch.Tensor] | None = None
+            self.ys: list[torch.Tensor] = []
+            self.prevs: list[np.ndarray] = []
+            self.stages: list[str] = list(training.stages)
+            for st in self.stages:
+                if geometry and st not in LEDGES:
+                    raise ValueError(f"No measured ledges for {st}")
+                if platforms and st not in PLATFORMS:
+                    raise ValueError(f"No measured platforms for {st}")
+            seq_lengths = [training.seq_len(idx) for idx in range(n_orig)]
+            base_versions = versions if versions is not None else training.versions[:n_orig]
+        else:
+            self.shard = None
+            raw_x_dim = training[0][0].shape[1]
+            self.has_moves = raw_x_dim in (len(MOVE_FEATURES), len(LEGACY_MOVE_FEATURES))
+            prev_dim = training[0][2].shape[1]
+            out_full_dim = training[0][1].shape[1]
+            self.xs = []
+            self.move_ids = [] if self.has_moves else None
+            self.move_times = [] if self.has_moves else None
+            self.ys = []
+            self.prevs = []
+            self.stages = []
+
+            # Pop from training in-place and store observations in float16 (preserving exact int32 motion IDs).
+            n_orig = len(training)
+            for _ in range(n_orig):
+                x, y, previous, stage = training.pop(0)
+                if geometry and stage not in LEDGES:
+                    raise ValueError(f"No measured ledges for {stage}")
+                if platforms and stage not in PLATFORMS:
+                    raise ValueError(f"No measured platforms for {stage}")
+                if self.has_moves:
+                    assert self.move_ids is not None and self.move_times is not None
+                    self.xs.append(x[:, :-6].to(torch.float16).contiguous())
+                    self.move_ids.append(x[:, -6:-2].to(torch.int32).contiguous())
+                    self.move_times.append(x[:, -2:].to(torch.float16).contiguous())
+                else:
+                    self.xs.append(x.to(torch.float16).contiguous())
+                y_bool = y if y.dtype == torch.bool else (y > 0.5)
+                self.ys.append(y_bool.contiguous())
+                self.prevs.append(np.ascontiguousarray(previous, dtype=bool))
+                self.stages.append(stage)
+            seq_lengths = [len(t) for t in self.xs]
+            base_versions = versions[:n_orig] if versions is not None else [None] * n_orig
+
+        self.versions: list[str | None] = list(base_versions)
         self.ctx_dim = 0 if contexts is None else contexts[0].numel()
-        self.obs_with_geo_dim = raw_x_dim + (8 if geometry else 0)
+        self.obs_with_geo_dim = (
+            raw_x_dim + (8 if geometry else 0) + (PLATFORM_DIM if platforms else 0)
+        )
         self.in_dim = self.obs_with_geo_dim + prev_dim + self.ctx_dim
         self.out_dim = int(GAMEPLAY_COLUMNS.sum()) if gameplay_only else out_full_dim
-
-        self.xs: list[torch.Tensor] = []
-        self.move_ids: list[torch.Tensor] | None = [] if self.has_moves else None
-        self.move_times: list[torch.Tensor] | None = [] if self.has_moves else None
-        self.ys: list[torch.Tensor] = []
-        self.prevs: list[np.ndarray] = []
-        self.stages: list[str] = []
-
-        # Pop from training in-place and store observations in float16 (preserving exact int32 motion IDs).
-        n_orig = len(training)
-        for _ in range(n_orig):
-            x, y, previous, stage = training.pop(0)
-            if geometry and stage not in LEDGES:
-                raise ValueError(f"No measured ledges for {stage}")
-            if self.has_moves:
-                assert self.move_ids is not None and self.move_times is not None
-                self.xs.append(x[:, :-6].to(torch.float16).contiguous())
-                self.move_ids.append(x[:, -6:-2].to(torch.int32).contiguous())
-                self.move_times.append(x[:, -2:].to(torch.float16).contiguous())
-            else:
-                self.xs.append(x.to(torch.float16).contiguous())
-            y_bool = y if y.dtype == torch.bool else (y > 0.5)
-            self.ys.append(y_bool.contiguous())
-            self.prevs.append(np.ascontiguousarray(previous, dtype=bool))
-            self.stages.append(stage)
 
         entries: list[tuple[int, int, bool]] = [(idx, idx, False) for idx in range(n_orig)]
         self.mirrored_count = 0
@@ -459,7 +503,7 @@ class LazyWindowStore:
         self.lengths: list[int] = []
         rows: list[tuple[int, int, int, int, int]] = []
         for base_idx, ctx_idx, is_mir in entries:
-            seq_len = len(self.xs[base_idx])
+            seq_len = seq_lengths[base_idx]
             win_count = (seq_len + length - 1) // length
             self.lengths.append(win_count)
             for start in range(0, seq_len, length):
@@ -471,9 +515,14 @@ class LazyWindowStore:
     def __len__(self) -> int:
         return len(self.table)
 
-    def fetch(self, batch: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def fetch(
+        self,
+        batch: torch.Tensor,
+        *,
+        pad_to: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         indices = batch.tolist()
-        bsz = len(indices)
+        bsz = max(len(indices), pad_to or 0)
         xb = torch.zeros((bsz, self.length, self.in_dim), dtype=torch.float32)
         yb = torch.zeros((bsz, self.length, self.out_dim), dtype=torch.float32)
         valid = torch.zeros((bsz, self.length), dtype=torch.bool)
@@ -483,27 +532,33 @@ class LazyWindowStore:
             base_idx, ctx_idx, start, span, is_mir = self.table[win_idx]
             end = int(start + span)
             stage = self.stages[base_idx]
-            cx = self.xs[base_idx][start:end].to(torch.float32)
-            if self.has_moves:
-                assert self.move_ids is not None and self.move_times is not None
-                cx = torch.cat(
-                    (
-                        cx,
-                        self.move_ids[base_idx][start:end].to(torch.float32),
-                        self.move_times[base_idx][start:end].to(torch.float32),
-                    ),
-                    dim=-1,
-                )
-            cy_bool = self.ys[base_idx][start:end]
-            cprev = self.prevs[base_idx][start:end]
+            ver = self.versions[base_idx]
+            if self.shard is not None:
+                cx, cy_bool, cprev = self.shard.slice_window(base_idx, start, end)
+            else:
+                cx = self.xs[base_idx][start:end].to(torch.float32)
+                if self.has_moves:
+                    assert self.move_ids is not None and self.move_times is not None
+                    cx = torch.cat(
+                        (
+                            cx,
+                            self.move_ids[base_idx][start:end].to(torch.float32),
+                            self.move_times[base_idx][start:end].to(torch.float32),
+                        ),
+                        dim=-1,
+                    )
+                cy_bool = self.ys[base_idx][start:end]
+                cprev = self.prevs[base_idx][start:end]
             if is_mir:
-                cx, cy_f, cprev, _ = mirror_replay((cx, cy_bool.float(), cprev, stage))
+                cx, cy_f, cprev, _ = mirror_replay((cx, cy_bool.float(), cprev, stage), ver)
                 cy_out = cy_f[:, self.gameplay_mask] if self.gameplay_only else cy_f
             else:
                 cy_sel = cy_bool[:, self.gameplay_mask] if self.gameplay_only else cy_bool
                 cy_out = cy_sel.float()
             if self.geometry:
-                cx = torch.cat((cx, ledge_features(cx, stage)), dim=-1)
+                cx = torch.cat((cx, ledge_features(cx, stage, ver)), dim=-1)
+            if self.platforms:
+                cx = torch.cat((cx, platform_features(cx, stage, ver)), dim=-1)
             prev_end = obs_end + cprev.shape[1]
             xb[out_row, :span, :obs_end] = cx
             xb[out_row, :span, obs_end:prev_end] = torch.from_numpy(cprev).float()

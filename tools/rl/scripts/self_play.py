@@ -426,6 +426,7 @@ def _collect_one_match(
     both_learners: bool,
     learner_seat: int,
     temperature: float,
+    game_version: str | None = None,
 ) -> tuple[list[RolloutTrajectory], dict]:
     traces: dict[int, Trajectory] = {1: [], 2: []}
     policies = {}
@@ -447,6 +448,7 @@ def _collect_one_match(
             temperature,
             seed_base + seat - 1,
             trajectory=traj_buf,
+            game_version=game_version,
         )
         policies[seat] = act_fn
         builders[seat] = builder
@@ -489,7 +491,7 @@ def _collect_one_match(
 
 
 def train(
-    source: Path,
+    source: str | Path,
     output: Path,
     games: int,
     max_ticks: int,
@@ -515,10 +517,11 @@ def train(
     unfreeze_last: bool = False,
     unfreeze_all: bool = False,
     anchor_opponent_prob: float = 0.25,
-    opponent_checkpoint: Path | None = None,
+    opponent_checkpoint: str | Path | None = None,
     opponent_fighter: str | None = None,
     stocks: int = 1,
     workers: int = 1,
+    recycle_every: int = 150,
     device: str = "auto",
     game_version: str | None = None,
 ) -> None:
@@ -529,6 +532,7 @@ def train(
         or max_ticks < 1
         or stocks < 1
         or rollout_games < 1
+        or recycle_every < 0
         or not 1 <= workers <= len(WORKER_PORTS)
         or not 0 <= gamma <= 1
         or not 0 <= gae_lambda <= 1
@@ -548,17 +552,22 @@ def train(
         raise ValueError("External opponent checkpoints and multi-worker rollouts require --algorithm ppo")
 
     torch.set_num_threads(1)
-    saved = torch.load(source, map_location="cpu", weights_only=True)
+    source_path, source_rec = bc.resolve_checkpoint(source)
+    saved = torch.load(source_path, map_location="cpu", weights_only=True)
     resolved_fighter = fighter or bc.checkpoint_fighters(saved)[0]
+    parent_label = source_rec.id if source_rec is not None else source_path.name
 
     if opponent_checkpoint is not None:
-        opp_saved = torch.load(opponent_checkpoint, map_location="cpu", weights_only=True)
+        opp_path, _ = bc.resolve_checkpoint(opponent_checkpoint)
+        opp_saved = torch.load(opp_path, map_location="cpu", weights_only=True)
         resolved_opp_fighter = opponent_fighter or bc.checkpoint_fighters(opp_saved)[0]
     else:
         opp_saved = saved
         resolved_opp_fighter = opponent_fighter or resolved_fighter
 
-    model, context, stage = bc.restore_model(saved, stage, resolved_opp_fighter, resolved_fighter)
+    model, context, stage = bc.restore_model(
+        saved, stage, resolved_opp_fighter, resolved_fighter, game_version=game_version
+    )
     if not isinstance(model, bc.GRUPolicy) or not model.fixed_settings:
         raise ValueError("Self-play requires a fixed-settings GRU or TransformerLike policy")
 
@@ -630,7 +639,7 @@ def train(
             result = {
                 **saved,
                 "weights": model.state_dict(),
-                "self_play": dict(config, updates=updates, ticks=total_ticks, parent=source.name),
+                "self_play": dict(config, updates=updates, ticks=total_ticks, parent=parent_label),
             }
             result.pop("holdout_bce", None)
             with output.open("xb") as stream:
@@ -646,7 +655,9 @@ def train(
     cpu_anchor.requires_grad_(False)
 
     if opponent_checkpoint is not None:
-        ext_opp_model, opp_context, _ = bc.restore_model(opp_saved, stage, resolved_fighter, resolved_opp_fighter)
+        ext_opp_model, opp_context, _ = bc.restore_model(
+            opp_saved, stage, resolved_fighter, resolved_opp_fighter, game_version=game_version
+        )
         ext_opp_model.cpu().eval()
         ext_opp_model.requires_grad_(False)
     else:
@@ -704,53 +715,70 @@ def train(
 
     with bc.tracking_run(project, config) as run, ExitStack() as stack:
         envs: list[bc.SSF2Env] = []
+        worker_ctxs: dict[int, object] = {}
+        env_runs: list[int] = []
         actual_workers = min(workers, games, rollout_games)
-        if actual_workers == 1:
-            envs.append(
-                stack.enter_context(
-                    closing(
-                        bc.SSF2Env(
-                            players=dummy_players,
-                            stage=stage,
-                            lives=stocks,
-                            lockstep=True,
-                            lockstep_mode="synchronous",
-                            coalesce_inputs=True,
-                            state_transport="binary-v3",
-                            step_timeout=20,
-                            max_episode_frames=max_ticks,
-                            game_version=game_version,
-                            visible=False,
-                        )
-                    )
-                )
+
+        def _make_single_env() -> bc.SSF2Env:
+            return bc.SSF2Env(
+                players=dummy_players,
+                stage=stage,
+                lives=stocks,
+                lockstep=True,
+                lockstep_mode="synchronous",
+                coalesce_inputs=True,
+                state_transport="binary-v3",
+                step_timeout=20,
+                max_episode_frames=max_ticks,
+                game_version=game_version,
+                visible=False,
             )
+
+        def _make_worker_env(port: int) -> bc.SSF2Env:
+            return bc.SSF2Env(
+                port=port,
+                auto_launch=False,
+                players=dummy_players,
+                stage=stage,
+                lives=stocks,
+                lockstep=True,
+                lockstep_mode="synchronous",
+                coalesce_inputs=True,
+                state_transport="binary-v3",
+                step_timeout=20,
+                max_episode_frames=max_ticks,
+                game_version=game_version,
+            )
+
+        if actual_workers == 1:
+            envs.append(_make_single_env())
+            env_runs.append(0)
+            stack.callback(lambda: envs[0].close())
         else:
             bc.stop_game()
             for wid in range(actual_workers):
-                port = stack.enter_context(
-                    launch_worker(WORKER_PORTS[wid], game_version=game_version, visible=False)
-                )
-                envs.append(
-                    stack.enter_context(
-                        closing(
-                            bc.SSF2Env(
-                                port=port,
-                                auto_launch=False,
-                                players=dummy_players,
-                                stage=stage,
-                                lives=stocks,
-                                lockstep=True,
-                                lockstep_mode="synchronous",
-                                coalesce_inputs=True,
-                                state_transport="binary-v3",
-                                step_timeout=20,
-                                max_episode_frames=max_ticks,
-                                game_version=game_version,
-                            )
-                        )
-                    )
-                )
+                port = WORKER_PORTS[wid]
+                ctx = launch_worker(port, game_version=game_version, visible=False)
+                ctx.__enter__()
+                worker_ctxs[wid] = ctx
+                stack.callback(lambda idx=wid: worker_ctxs[idx].__exit__(None, None, None))
+                envs.append(_make_worker_env(port))
+                env_runs.append(0)
+                stack.callback(lambda idx=wid: envs[idx].close())
+
+        def _recycle_env(wid: int) -> None:
+            envs[wid].close()
+            if actual_workers == 1:
+                bc.stop_game()
+                envs[0] = _make_single_env()
+            else:
+                port = WORKER_PORTS[wid]
+                worker_ctxs[wid].__exit__(None, None, None)
+                new_ctx = launch_worker(port, game_version=game_version, visible=False)
+                new_ctx.__enter__()
+                worker_ctxs[wid] = new_ctx
+                envs[wid] = _make_worker_env(port)
+            env_runs[wid] = 0
 
         while games_done < games:
             batch_n = min(rollout_games, games - games_done)
@@ -773,6 +801,8 @@ def train(
 
             if len(envs) == 1:
                 for g_num, both_learners, learner_seat in specs:
+                    if recycle_every > 0 and env_runs[0] >= recycle_every:
+                        _recycle_env(0)
                     trajs, st = _collect_one_match(
                         envs[0],
                         saved=saved,
@@ -788,13 +818,17 @@ def train(
                         both_learners=both_learners,
                         learner_seat=learner_seat,
                         temperature=temperature,
+                        game_version=game_version,
                     )
+                    env_runs[0] += 1
                     batch_trajs.extend(trajs)
                     batch_stats.append(st)
             else:
                 def _worker_collect(args_tuple):
                     env_idx, (g_num, both_learners, learner_seat) = args_tuple
-                    return _collect_one_match(
+                    if recycle_every > 0 and env_runs[env_idx] >= recycle_every:
+                        _recycle_env(env_idx)
+                    res = _collect_one_match(
                         envs[env_idx],
                         saved=saved,
                         learner_model=rollout_model,
@@ -809,7 +843,10 @@ def train(
                         both_learners=both_learners,
                         learner_seat=learner_seat,
                         temperature=temperature,
+                        game_version=game_version,
                     )
+                    env_runs[env_idx] += 1
+                    return res
 
                 for start in range(0, len(specs), len(envs)):
                     sub_specs = specs[start : start + len(envs)]
@@ -864,7 +901,7 @@ def train(
                 config,
                 updates=updates,
                 ticks=total_ticks,
-                parent=source.name,
+                parent=parent_label,
                 critic_weights=cpu_critic,
             ),
         }
@@ -876,7 +913,7 @@ def train(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path)
+    parser.add_argument("source", help="parent registry ID (e.g. marth-bc003) or .pt path")
     parser.add_argument("output", type=Path)
     parser.add_argument("--algorithm", choices=["ppo", "reinforce"], default="ppo")
     parser.add_argument("--games", type=int, default=10)
@@ -884,7 +921,7 @@ def main() -> None:
     parser.add_argument("--ppo-epochs", type=int, default=4, help="PPO optimization passes per rollout")
     parser.add_argument("--stage", default="battlefield")
     parser.add_argument("--fighter", help="character ID (default: checkpoint fighter)")
-    parser.add_argument("--opponent-checkpoint", type=Path, help="optional fixed opponent checkpoint")
+    parser.add_argument("--opponent-checkpoint", help="optional fixed opponent registry ID or .pt path")
     parser.add_argument("--opponent-fighter", help="opponent character ID (default: opponent checkpoint fighter)")
     parser.add_argument("--anchor-opponent-prob", type=float, default=0.25,
                         help="probability of facing the frozen BC anchor instead of mirror self-play")
@@ -904,6 +941,8 @@ def main() -> None:
     unfreeze.add_argument("--unfreeze-all", action="store_true", help="fine-tune the entire recurrent network")
     parser.add_argument("--workers", type=int, choices=range(1, len(WORKER_PORTS) + 1), default=1,
                         help="parallel AIR worker processes for PPO rollouts (1-4)")
+    parser.add_argument("--recycle-every", type=int, default=150,
+                        help="restart each AIR rollout worker after N matches to bound Flash heap growth (0 disables)")
     parser.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="auto")
     parser.add_argument("--game-version", help="optional game build version (e.g. 1.4.0.1 or hayven-1.6)")
     parser.add_argument("--seed", type=int, default=0)
@@ -938,6 +977,7 @@ def main() -> None:
             opponent_fighter=args.opponent_fighter,
             stocks=args.stocks,
             workers=args.workers,
+            recycle_every=args.recycle_every,
             device=args.device,
             game_version=args.game_version,
         )

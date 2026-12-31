@@ -125,6 +125,28 @@ and supporting up to 4 parallel AIR rollout workers (`--workers 1..4`). Pass
 Interactive Human-vs-Bot play is demonstrated in
 [`notebooks/n6_play_vs_bot.ipynb`](../../notebooks/n6_play_vs_bot.ipynb).
 
+### Model registry, skins, and in-game version tags
+
+Trained BC and RL checkpoints are versioned sequentially (`marth-bc001`,
+`marth-bc002`, `marth-bc003`, `samus-bc001`, `marth-rl001`, …) in
+`models/registry.json`. Each entry automatically gets a short in-game overhead
+and HUD tag (`BC003`, `RL001`) plus a deterministic alternate skin (`costume`
+`0..5`, leaving `-1` classic base skin for Human Player 1 and automatically
+avoiding skin collisions in ditto matches):
+
+```sh
+# List all registered models:
+.venv/bin/python tools/rl/scripts/behavioral_clone.py models
+
+# Register a new Colab or local checkpoint with the next sequential ID:
+.venv/bin/python tools/rl/scripts/behavioral_clone.py register ~/Downloads/model.best.pt \
+    --slug v2-moves-plat --parent marth-bc003 --notes "4,120 replays, embed_moves+platforms+version" --move
+
+# Play, evaluate, or run PPO self-play by registry ID or selector (marth:latest, marth:best):
+.venv/bin/python tools/rl/scripts/behavioral_clone.py play marth:latest --visible
+.venv/bin/python tools/rl/scripts/evaluate_mirrors.py marth-bc004 marth-bc003 eval.csv --stage battlefield --visible
+```
+
 ### Replay-backed save points
 
 Rebuild the research SWF and use an unchanged two-human recording:
@@ -239,15 +261,21 @@ recurrent windows. The full dataset must fit on the chosen device.
 
 ```sh
 .venv/bin/python tools/rl/scripts/behavioral_clone.py train TRAIN.ssfrec HOLDOUT.ssfrec ssf2.zip \
-    --cache-dir ~/.cache/ssf2-bc --colab-zip
+    --cache-dir ~/.cache/ssf2-bc --colab-zip --sharded
 ```
 
-This reuses cached captures, runs the local game for missing captures, then
-exports the trainer, Python package, selected replays, caches and model flags
-without training. Use `--capture-only` instead to populate just the cache
-(the checkpoint argument is ignored). Keep the archive private. Upload
-`ssf2.zip` to My Drive, open [the notebook](behavioral_clone.ipynb) in
-Google Colab, select a GPU runtime and run both code cells. Set epochs, batch
+This reuses cached captures, runs the local game for missing captures (recycling
+each AIR worker every `--recycle-every 150` replays so Flash heaps stay flat),
+then exports the trainer, Python package, and model flags without training.
+Adding `--sharded` packs all training sequences into contiguous memory-mapped
+`.npy` arrays (`xs.npy` `float16`, bit-packed `ys_packed.npy` / `prevs_packed.npy`
+`uint32`) instead of thousands of individual `.ssfrec`/`.npz` files, and
+`train MODEL.pt --manifest training.json` loads either sharded or replay-list
+archives without hitting CLI argument or RAM limits across 50k+ perspectives
+(you can also pack/train locally with `--shard-dir DIR`). Use `--capture-only`
+instead to populate just the cache (or cache + `--shard-dir`). Keep the archive
+private. Upload `ssf2.zip` to My Drive, open [the notebook](behavioral_clone.ipynb)
+in Google Colab, select a GPU runtime and run both code cells. Set epochs, batch
 size and AMP in the notebook. Download `model.best.pt` or `model.pt` from
 `My Drive/ssf2-checkpoints/run-01` for local playback.
 
@@ -257,11 +285,15 @@ epoch always runs validation. `--save-latest` writes a separate resumable
 snapshot each epoch. To continue, use `--resume model.latest.pt` with the
 same inputs, architecture, batch size and AMP setting, increasing `--gru-epochs`
 to the desired total. To fine-tune a pretrained `.pt` or `.best.pt` checkpoint on
-a new replay split (for example pretraining on `1.3.1.2` and fine-tuning on
-`1.4.0.1` + `hayven-1.6`), pass `--init-from base.best.pt --lr 1e-4` (automatically
-merging `--match-context` vocabularies when new stages or opponents appear).
+a new replay split or specialist character (for example pretraining a universal
+`--fighter all --match-context` model across 50k+ perspectives and fine-tuning
+`--fighter samus --init-from universal.best.pt --lr 1e-4`), `--init-from`
+automatically adapts `--match-context` vocabularies (`stages`, `opponents`,
+`fighters`, and `--version-context` `versions`) as well as `--embed-moves`
+motion embedding rows by label name.
 Pass `--player-name TAG` to restrict demonstrations to specific in-file player
-tags (case-insensitive). In Colab set `resume = True` and reuse the run name.
+tags (case-insensitive), or comma-separate `--fighter peach,marth,sheik,samus`.
+In Colab set `resume = True` and reuse the run name.
 
 With the `rl` extra installed and the research build available, pass two
 different Marth vs. Lloyd replays from the same stage. The first is for
@@ -362,10 +394,13 @@ Two optional GRU flags work independently and reuse the same replay caches:
   choices for the earlier bits only; evaluation and play use the model's
   own choices. All 19 decisions still form one mask per tick. This is not
   a hard constraint against opposing directions.
-- `--match-context` adds one-hot stage and opponent IDs from replay metadata.
+- `--match-context` adds one-hot stage and opponent IDs (plus fighter IDs in
+  multi-fighter runs, and game build versions `1.3.1.2` / `1.4.0.1` / `hayven-1.6`
+  when `--version-context` is enabled) from replay metadata.
   The checkpoint stores training-only vocabularies. Unknown IDs give an
   all-zero vector for that field. Live play defaults to the holdout stage
-  and Lloyd; `--stage` and `--opponent` set both the game and model context.
+  and Lloyd; `--stage`, `--opponent`, `--fighter`, and `--game-version` set
+  both the game and model context.
 
 Two more optional GRU flags can be combined with either of the above:
 
@@ -387,21 +422,27 @@ Two more optional GRU flags can be combined with either of the above:
   labels, and never augments the holdout. Other stages keep their originals.
 - `--geometry` adds signed distances from both ledges, height above the hang
   line and a horizontal outside flag for each fighter. These use measured
-  static hang positions, not a collision map or a scripted recovery rule.
+  static hang positions (with version-aware `draculascastle` ledges when
+  `--version-context` is active), not a collision map or a scripted recovery rule.
   Supported stages are listed in `LEDGES` in `scripts/behavioral_clone.py`.
   Unmeasured stages raise an error when geometry is enabled.
+- `--platforms` adds 10 features (`5` per fighter: `has_platform`, signed left/right
+  platform-edge offsets `dl`/`dr`, surface `dy`, and horizontal alignment flag)
+  relative to the nearest static elevated platform in `PLATFORMS` (all zeros on
+  platformless stages like `finaldestination` and `waitingroom`).
 
-Both flags require `--gru-epochs`. Either uses unclipped fighter positions
-scaled by 400, with a separate `-unclipped` cache suffix. Omit `--cache-only`
-on the first run. Mirrors and geometry are derived after loading the cache.
+All three flags require `--gru-epochs`, reuse `-unclipped` caches without
+recapture, and derive features on the fly during window fetching and live play.
 
 ### Animation and move embeddings
 
 `--embed-moves` requires `--gru-epochs` and includes `--embed-states`.
 It adds the animation label, attack label and animation frame number for
 each fighter. Both labels use a shared 16-dimensional embedding table;
-frame numbers are divided by 60 without clipping. The checkpoint stores
-the training vocabulary. Missing labels and unseen labels are distinct.
+frame numbers are divided by 60 without clipping. Pass `--max-motion-vocab K`
+(e.g. `512` or `1024`) to cap the embedding table to `""` (`1`) plus the top
+`K - 1` most frequent training labels, mapping rare tail animations to `<unk>` (`0`).
+The checkpoint stores the training vocabulary. Missing labels and unseen labels are distinct.
 
 Rebuild with `bash tools/rl/scripts/build_research_swf.sh` and restart
 the research game. Omit `--cache-only` on the first capture. The new

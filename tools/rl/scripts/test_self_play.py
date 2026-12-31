@@ -236,3 +236,137 @@ def test_load_bot_resets_recurrent_state_on_rematch(tmp_path):
     bot.reset()
     second_pass = [bot.act(frame, 2) for _ in range(5)]
     assert first_pass == second_pass
+
+
+def test_self_play_recycles_rollout_env_periodically(tmp_path, monkeypatch):
+    import numpy as np
+
+    bc = sp.bc
+    model = bc.GRUPolicy(hidden_size=16, fixed_settings=True, tx_like=True)
+    src = tmp_path / "src.pt"
+    out = tmp_path / "out.pt"
+    torch.save(
+        dict(
+            architecture="tx_like",
+            weights=model.state_dict(),
+            hidden_size=16,
+            layers=2,
+            autoregressive=False,
+            residual_head=False,
+            lstm_head=False,
+            match_vocab=None,
+            features=bc.FEATURE_NAMES,
+            bits=bc.GAME_BITS.tolist(),
+            stage="battlefield",
+            settings_mask=0,
+        ),
+        src,
+    )
+
+    events: list[str] = []
+
+    class FakeEnv:
+        def __init__(self, **kwargs):
+            events.append("open")
+            self.players = kwargs["players"]
+            self._tick = 0
+            self._last_state = None
+
+        def reset(self, *, players=None, stage=None):
+            if players is not None:
+                self.players = players
+            self._tick = 0
+            state = self._frame(0.0)
+            self._last_state = state
+            return np.zeros(bc.OBS_DIM, dtype=np.float32), {
+                "me": {"damage": 0.0, "stocks": 1},
+                "opp": {"damage": 0.0, "stocks": 1},
+            }
+
+        def _frame(self, opp_dmg: float) -> dict:
+            return {
+                "frame": self._tick + 1,
+                "paused": 0,
+                "chars": [
+                    {"id": 1, "x": -20.0, "y": 0.0, "nxs": 0.0, "nys": 0.0, "facing": 1, "damage": 0.0,
+                     "stocks": 1, "ground": 1, "jumpCount": 0, "shieldPower": 100.0, "shielding": 0,
+                     "hitstun": 0, "atkFrame": 0, "atkExec": 0.0, "hanging": 0, "dead": 0, "controls": 0},
+                    {"id": 2, "x": 20.0, "y": 0.0, "nxs": 0.0, "nys": 0.0, "facing": 0, "damage": opp_dmg,
+                     "stocks": 1 if self._tick < 3 else 0, "ground": 1, "jumpCount": 0, "shieldPower": 100.0,
+                     "shielding": 0, "hitstun": 0, "atkFrame": 0, "atkExec": 0.0, "hanging": 0, "dead": 0, "controls": 0},
+                ],
+            }
+
+        def step(self):
+            self._tick += 1
+            f = self._frame(float(self._tick * 5))
+            self._last_state = f
+            for seat, bot in self.players.items():
+                if hasattr(bot, "act"):
+                    bot.act(f, seat)
+            done = self._tick >= 3
+            return (
+                np.zeros(bc.OBS_DIM, dtype=np.float32),
+                0.0,
+                done,
+                False,
+                {
+                    "me": {"damage": 0.0, "stocks": 1},
+                    "opp": {"damage": float(self._tick * 5), "stocks": 0 if done else 1},
+                },
+            )
+
+        def close(self):
+            events.append("close")
+
+    monkeypatch.setattr(bc, "SSF2Env", FakeEnv)
+    monkeypatch.setattr(bc, "stop_game", lambda: events.append("stop"))
+
+    sp.train(
+        src,
+        out,
+        games=5,
+        max_ticks=20,
+        lr=1e-4,
+        gamma=0.99,
+        seed=0,
+        project=None,
+        rollout_games=2,
+        ppo_epochs=1,
+        recycle_every=2,
+        device="cpu",
+    )
+    # 5 games with recycle_every=2: initial open + recycled before game 3 and before game 5 = 3 opens!
+    assert events.count("open") == 3
+    assert out.is_file()
+
+
+def test_evaluate_mirrors_visible_disables_coalesce_inputs(monkeypatch):
+    captured = {}
+
+    class FakeVisibleEnv:
+        def __init__(self, **kwargs):
+            # Validate via real SSF2Env parameter rules that lockstep_mode='render' + coalesce_inputs don't conflict!
+            if kwargs.get("coalesce_inputs") and kwargs.get("lockstep_mode") != "synchronous":
+                raise ValueError("coalesce_inputs requires synchronous lockstep")
+            captured.update(kwargs)
+
+        def reset(self):
+            return None, {"me": {"id": 1, "x": -50.0, "damage": 0.0, "stocks": 1},
+                          "opp": {"id": 2, "x": 50.0, "damage": 0.0, "stocks": 1}}
+
+        def step(self):
+            return None, 0.0, True, False, {"me": {"id": 1, "x": -40.0, "damage": 0.0, "stocks": 1},
+                                            "opp": {"id": 2, "x": 40.0, "damage": 25.0, "stocks": 0}}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mirrors.bc, "SSF2Env", FakeVisibleEnv)
+    res = mirrors.match({1: "p1", 2: "p2"}, "battlefield", 10, visible=True)
+    assert captured["lockstep_mode"] == "render"
+    assert captured["coalesce_inputs"] is False
+    assert captured["visible"] is True
+    assert res["result"] == "p1"
+
+

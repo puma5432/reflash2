@@ -5,7 +5,8 @@ FFDec.app
 build/swf_checkpoints/
 decompiled/
 .macos/
-models/
+models/*
+!models/registry.json
 notebooks/rl-experiments/
 *.pt
 *.onnx

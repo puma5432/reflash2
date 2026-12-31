@@ -17,14 +17,14 @@ class Bot(Player):
         pass
 
     def describe(self) -> str:
-        return f"Python {type(self).__name__} ({self.name}), character={self.character or 'default'}"
+        return f"Python {type(self).__name__} ({self.name}), character={self.character or 'default'}{self._appearance_suffix()}"
 
 
 class Agent(Bot):
     name = "agent"
 
     def describe(self) -> str:
-        return f"external agent (step-driven), character={self.character or 'default'}"
+        return f"external agent (step-driven), character={self.character or 'default'}{self._appearance_suffix()}"
 
 
 class ZeroBot(Bot):

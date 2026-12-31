@@ -14,6 +14,7 @@ from torch import nn
 from ..game.controls import describe_mask
 from .features import (
     BITS,
+    EMBED_DIM,
     FEATURE_NAMES,
     GAMEPLAY_COLUMNS,
     GAME_BITS,
@@ -33,6 +34,7 @@ from .features import (
     match_features,
     match_vocab,
     mirror_replay,
+    platform_features,
     tracking_run,
 )
 from .models import (
@@ -43,6 +45,7 @@ from .models import (
     sequence_inputs,
     sequence_windows,
 )
+from .shards import ShardReader
 
 
 def fit(
@@ -64,7 +67,7 @@ def fit(
 
 
 def train_gru(
-    training: list[ReplayPairs],
+    training: list[ReplayPairs] | ShardReader,
     holdout: ReplayPairs,
     train_names: list[str],
     holdout_name: str,
@@ -77,10 +80,12 @@ def train_gru(
     stateful: bool = False,
     mirror: bool = False,
     geometry: bool = False,
+    platforms: bool = False,
     motion_vocab: dict[str, int] | None = None,
     wandb_project: str | None = None,
     hidden_size: int = 256,
     layers: int = 2,
+    embed_dim: int = EMBED_DIM,
     save_best: bool = False,
     residual_head: bool = False,
     tx_like: bool = False,
@@ -97,12 +102,17 @@ def train_gru(
     fighters: list[str] | None = None,
     primary_fighter: str = "marth",
     validation_match: tuple[str, str] = ("marth", "lloyd"),
+    versions: list[str | None] | None = None,
+    holdout_version: str | None = None,
+    version_context: bool = False,
     observation_mask: list[int] | None = None,
 ) -> None:
     if lr <= 0 or not np.isfinite(lr):
         raise ValueError("Learning rate must be finite and positive")
     if resume is not None and init_from is not None:
         raise ValueError("--resume and --init-from are mutually exclusive")
+    if not training:
+        raise ValueError("Expected at least one training sequence")
     init_payload = (
         torch.load(init_from, map_location="cpu", weights_only=True)
         if init_from is not None
@@ -115,24 +125,38 @@ def train_gru(
     original_count = len(training)
     if fighters is not None and (opponents is None or len(fighters) != original_count):
         raise ValueError("Each fighter needs a matching opponent and training sequence")
+    if versions is not None and len(versions) != original_count:
+        raise ValueError("Each training sequence needs a matching version entry")
+    base_stages = (
+        list(training.stages)
+        if isinstance(training, ShardReader)
+        else [p[3] for p in training]
+    )
     extra_mirror_indices: list[int] = []
+    mirrored_opponents = opponents
+    mirrored_fighters = fighters
+    mirrored_versions = versions
     if mirror:
-        extra_mirror_indices = [i for i, p in enumerate(training) if p[3] in MIRROR_STAGES]
+        extra_mirror_indices = [i for i, st in enumerate(base_stages) if st in MIRROR_STAGES]
         if not extra_mirror_indices:
             raise ValueError("No training replay supports mirroring")
-        if opponents is not None:
-            opponents = opponents + [opponents[i] for i in extra_mirror_indices]
-        if fighters is not None:
-            fighters = fighters + [fighters[i] for i in extra_mirror_indices]
+        if mirrored_opponents is not None:
+            mirrored_opponents = mirrored_opponents + [mirrored_opponents[i] for i in extra_mirror_indices]
+        if mirrored_fighters is not None:
+            mirrored_fighters = mirrored_fighters + [mirrored_fighters[i] for i in extra_mirror_indices]
+        if mirrored_versions is not None:
+            mirrored_versions = mirrored_versions + [mirrored_versions[i] for i in extra_mirror_indices]
         print(f"Mirrored {len(extra_mirror_indices)} of {original_count} training replays")
     vocab = contexts = val_context = None
     old_vocab = init_payload.get("match_vocab") if init_payload is not None else None
-    if opponents is not None:
-        all_stages = [p[3] for p in training] + [training[i][3] for i in extra_mirror_indices]
-        matches = list(zip(all_stages, opponents, strict=True))
+    if mirrored_opponents is not None:
+        all_stages = base_stages + [base_stages[i] for i in extra_mirror_indices]
+        matches = list(zip(all_stages, mirrored_opponents, strict=True))
         vocab = match_vocab(matches)
-        if fighters is not None:
-            vocab["fighters"] = sorted(set(fighters))
+        if mirrored_fighters is not None:
+            vocab["fighters"] = sorted(set(mirrored_fighters))
+        if version_context and mirrored_versions is not None:
+            vocab["versions"] = sorted({v for v in mirrored_versions if v})
         if isinstance(old_vocab, dict):
             vocab["stages"] = sorted(set(old_vocab.get("stages", [])) | set(vocab["stages"]))
             vocab["opponents"] = sorted(set(old_vocab.get("opponents", [])) | set(vocab["opponents"]))
@@ -140,20 +164,52 @@ def train_gru(
                 vocab["fighters"] = sorted(
                     set(old_vocab.get("fighters", [])) | set(vocab.get("fighters", []))
                 )
+            if "versions" in old_vocab or "versions" in vocab:
+                vocab["versions"] = sorted(
+                    set(old_vocab.get("versions", [])) | set(vocab.get("versions", []))
+                )
         contexts = [
-            match_features(vocab, *match, fighters[i] if fighters else primary_fighter)
+            match_features(
+                vocab,
+                *match,
+                mirrored_fighters[i] if mirrored_fighters else primary_fighter,
+                mirrored_versions[i] if mirrored_versions is not None else None,
+            )
             for i, match in enumerate(matches)
         ]
-        val_context = match_features(vocab, holdout[3], validation_match[1], validation_match[0])
+        val_context = match_features(
+            vocab,
+            holdout[3],
+            validation_match[1],
+            validation_match[0],
+            holdout_version,
+        )
     profile = None
     if fixed_settings:
-        counts: Counter[int] = Counter()
-        for pairs in training[:original_count]:
-            counts[controller_profile(pairs)] += len(pairs[0])
-        profile = counts.most_common(1)[0][0]
-        controller_profile(holdout)
+        if isinstance(training, ShardReader) and training.fixed_settings_profile is not None:
+            profile = training.fixed_settings_profile
+        elif isinstance(training, ShardReader):
+            counts: Counter[int] = Counter()
+            for idx in range(original_count):
+                s_len = training.seq_len(idx)
+                sx, sy_bool, sprev = training.slice_window(idx, 0, s_len)
+                counts[controller_profile((sx, sy_bool.float(), sprev, base_stages[idx]))] += s_len
+            profile = counts.most_common(1)[0][0]
+        else:
+            counts = Counter()
+            for pairs in training[:original_count]:
+                p_x, p_y, p_prev, p_st = pairs
+                p_y_f = p_y.float() if p_y.dtype == torch.bool else p_y
+                counts[controller_profile((p_x, p_y_f, p_prev, p_st))] += len(p_x)
+            profile = counts.most_common(1)[0][0]
+        hx0, hy0, hprev0, hst0 = holdout
+        controller_profile((hx0, hy0.float() if hy0.dtype == torch.bool else hy0, hprev0, hst0))
         print(f"Fixed playback settings: {describe_mask(profile) or 'none'}")
-    raw_width = training[0][0].shape[1]
+    raw_width = (
+        training.raw_x_dim
+        if isinstance(training, ShardReader)
+        else training[0][0].shape[1]
+    )
     is_legacy_v1 = raw_width in (
         LEGACY_OBS_DIM,
         len(LEGACY_STATE_FEATURES),
@@ -168,13 +224,18 @@ def train_gru(
         raise ValueError("Motion features and vocabulary must be provided together")
     if geometry:
         hx, hy, hprev, hstage = holdout
-        holdout = torch.cat((hx, ledge_features(hx, hstage)), dim=-1), hy, hprev, hstage
+        holdout = torch.cat((hx, ledge_features(hx, hstage, holdout_version)), dim=-1), hy, hprev, hstage
+    if platforms:
+        hx, hy, hprev, hstage = holdout
+        holdout = torch.cat((hx, platform_features(hx, hstage, holdout_version)), dim=-1), hy, hprev, hstage
     length = 80
     store = LazyWindowStore(
         training,
         length=length,
         mirror=mirror,
         geometry=geometry,
+        platforms=platforms,
+        versions=versions,
         contexts=contexts,
         gameplay_only=fixed_settings,
     )
@@ -189,9 +250,11 @@ def train_gru(
         layers=layers,
         motion_size=len(motion_vocab) + 1 if motion_vocab else 0,
         geometry=geometry,
+        platforms=platforms,
         residual_head=residual_head,
         tx_like=tx_like,
         lstm_head=lstm_head,
+        embed_dim=embed_dim,
         context_dim=0 if val_context is None else val_context.numel(),
         obs_dim=obs_dim,
     )
@@ -212,11 +275,13 @@ def train_gru(
                 [("s", s) for s in old_vocab.get("stages", [])]
                 + [("o", c) for c in old_vocab.get("opponents", [])]
                 + [("f", c) for c in old_vocab.get("fighters", [])]
+                + [("v", v) for v in old_vocab.get("versions", [])]
             )
             new_keys = (
                 [("s", s) for s in vocab.get("stages", [])]
                 + [("o", c) for c in vocab.get("opponents", [])]
                 + [("f", c) for c in vocab.get("fighters", [])]
+                + [("v", v) for v in vocab.get("versions", [])]
             )
             if old_w.shape[1] == base_cols + len(old_keys) and target_w.shape[1] == base_cols + len(new_keys):
                 adapted = torch.zeros_like(target_w, device=old_w.device)
@@ -226,6 +291,23 @@ def train_gru(
                     if key in old_index:
                         adapted[:, base_cols + new_idx] = old_w[:, base_cols + old_index[key]]
                 init_weights[first_key] = adapted
+        old_motion_vocab = init_payload.get("motion_vocab")
+        if (
+            model.motion_embedding is not None
+            and "motion_embedding.weight" in init_weights
+            and isinstance(old_motion_vocab, dict)
+            and motion_vocab is not None
+            and old_motion_vocab != motion_vocab
+        ):
+            old_m = init_weights["motion_embedding.weight"]
+            target_m = model.motion_embedding.weight.detach().to(old_m.device)
+            adapted_m = target_m.clone()
+            adapted_m[0] = old_m[0]
+            for label, new_id in motion_vocab.items():
+                old_id = old_motion_vocab.get(label)
+                if old_id is not None and 0 <= old_id < len(old_m) and 0 <= new_id < len(adapted_m):
+                    adapted_m[new_id] = old_m[old_id]
+            init_weights["motion_embedding.weight"] = adapted_m
         model.load_state_dict(init_weights)
         print(f"Initialized weights from {init_from}")
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
@@ -234,6 +316,8 @@ def train_gru(
     count = store.total_pairs
     print(f"{architecture.upper()}: {sum(p.numel() for p in model.parameters()):,} parameters; "
           f"{count:,} pairs from {seq_count} sequences")
+
+    pad_batch = batch_size if device.type == "mps" else None
 
     def train_epoch() -> float:
         model.train()
@@ -245,9 +329,15 @@ def train_gru(
             else ((batch, None) for batch in torch.randperm(len(store)).split(batch_size))
         )
         for batch, lanes in batches:
-            optimizer.zero_grad()
-            carry = None if lanes is None or hidden is None else hidden[:, lanes].detach()
-            xb_cpu, labels_cpu, mask_cpu = store.fetch(batch)
+            optimizer.zero_grad(set_to_none=True)
+            xb_cpu, labels_cpu, mask_cpu = store.fetch(batch, pad_to=pad_batch)
+            if lanes is None or hidden is None:
+                carry = None
+            elif xb_cpu.shape[0] == len(lanes):
+                carry = hidden[:, lanes].detach()
+            else:
+                carry = hidden.new_zeros((hidden.shape[0], xb_cpu.shape[0], hidden.shape[2]))
+                carry[:, : len(lanes)] = hidden[:, lanes].detach()
             if pin:
                 xb_cpu = xb_cpu.pin_memory()
                 labels_cpu = labels_cpu.pin_memory()
@@ -303,6 +393,12 @@ def train_gru(
         mirror=mirror,
         geometry=geometry,
     )
+    if platforms:
+        config["platforms"] = True
+    if version_context:
+        config["version_context"] = True
+    if embed_dim != EMBED_DIM:
+        config["embed_dim"] = embed_dim
     actual = holdout[1].numpy().astype(bool)
     val_targets = holdout[1][:, GAMEPLAY_COLUMNS] if fixed_settings else holdout[1]
     val_targets = val_targets.to(device)
@@ -326,6 +422,12 @@ def train_gru(
             primary_fighter=primary_fighter,
             validation_match=validation_match,
             observation_mask=observation_mask,
+        )
+    if versions is not None or holdout_version is not None or version_context:
+        signature.update(
+            versions=versions,
+            holdout_version=holdout_version,
+            version_context=version_context,
         )
     start = 1
     if resume is not None:
@@ -399,8 +501,14 @@ def train_gru(
             "holdout_replay": holdout_name,
             "observation_mask": observation_mask,
         }
+        if platforms:
+            payload["platforms"] = True
+        if embed_dim != EMBED_DIM:
+            payload["embed_dim"] = embed_dim
         if saved_fighters is not None:
             payload["fighters"] = saved_fighters
+        if holdout_version is not None and (version_context or (vocab and "versions" in vocab)):
+            payload["game_version"] = holdout_version
         torch.save(payload, path)
 
     with tracking_run(wandb_project, config) as run:
@@ -449,5 +557,7 @@ def train_gru(
                     print("Holdout with human input history, deterministic threshold:")
                     compare(predicted, holdout[2], actual)
                     save(checkpoint, epoch, bce)
+            if device.type == "mps":
+                torch.mps.empty_cache()
             snapshot(epoch)
     print(f"Saved {checkpoint}")

@@ -12,6 +12,7 @@ from ..policy.bots.policy import PolicyBot
 from ..policy.observation import build_obs
 from .features import (
     BITS,
+    EMBED_DIM,
     FEATURE_NAMES,
     GAMEPLAY_COLUMNS,
     GAME_BITS,
@@ -26,6 +27,7 @@ from .features import (
     LEGACY_STATE_FEATURES,
     MOVE_FEATURES,
     OBS_DIM,
+    PLATFORMS,
     SETTING_BITS,
     STATE_FEATURES,
     bc_observation,
@@ -35,10 +37,12 @@ from .features import (
     match_features,
     motion_ids,
     motion_row,
+    platform_features,
     state_observation,
     unclip_positions,
 )
 from .models import GRUPolicy, choose, make_model
+from .registry import fallback_signature, resolve_checkpoint
 
 
 def checkpoint_fighters(saved: dict) -> list[str]:
@@ -57,6 +61,8 @@ def restore_model(
     stage: str | None,
     opponent: str,
     fighter: str | None = None,
+    *,
+    game_version: str | None = None,
 ):
     saved_features = saved["features"]
     is_legacy_v1 = saved_features in (
@@ -95,15 +101,19 @@ def restore_model(
     output_bits = np.asarray(saved["bits"], dtype=np.int64)
     stage = stage if stage is not None else saved["stage"]
     geometry = saved.get("geometry", False)
+    platforms = saved.get("platforms", False)
     if geometry and stage not in LEDGES:
         raise ValueError(f"No measured ledges for {stage}")
+    if platforms and stage not in PLATFORMS:
+        raise ValueError(f"No measured platforms for {stage}")
     trained_fighters = checkpoint_fighters(saved)
     resolved_fighter = trained_fighters[0] if fighter is None else fighter
     if resolved_fighter not in trained_fighters:
         raise ValueError(f"Checkpoint was not trained to play {resolved_fighter}")
+    resolved_version = game_version if game_version is not None else saved.get("game_version")
     vocab = saved.get("match_vocab")
     context = (
-        match_features(vocab, stage, opponent, resolved_fighter)
+        match_features(vocab, stage, opponent, resolved_fighter, resolved_version)
         if vocab is not None
         else torch.empty(0)
     )
@@ -118,8 +128,10 @@ def restore_model(
             layers=saved.get("layers", 2),
             motion_size=len(motion_vocab) + 1 if motion_vocab else 0,
             geometry=geometry,
+            platforms=platforms,
             residual_head=saved.get("residual_head", False),
             lstm_head=saved.get("lstm_head", False),
+            embed_dim=saved.get("embed_dim", EMBED_DIM),
             context_dim=context.numel(),
             fixed_settings=fixed,
             input_bits=input_bits,
@@ -143,6 +155,7 @@ def make_player(
     seed: int,
     *,
     trajectory: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+    game_version: str | None = None,
 ):
     profile = saved.get("settings_mask")
     fixed = profile is not None
@@ -151,6 +164,8 @@ def make_player(
     input_bits = LEGACY_19_BITS if uses_legacy_19 else BITS
     gameplay_cols = LEGACY_GAMEPLAY_COLUMNS if uses_legacy_19 else GAMEPLAY_COLUMNS
     geometry = saved.get("geometry", False)
+    platforms = saved.get("platforms", False)
+    resolved_version = game_version if game_version is not None else saved.get("game_version")
     motion_vocab = saved.get("motion_vocab")
     saved_features = saved["features"]
     is_legacy_v1 = saved_features in (
@@ -178,7 +193,9 @@ def make_player(
         if saved.get("observation_mask"):
             x[saved["observation_mask"]] = 0
         if geometry:
-            x = torch.cat((x, ledge_features(x, stage)))
+            x = torch.cat((x, ledge_features(x, stage, resolved_version)))
+        if platforms:
+            x = torch.cat((x, platform_features(x, stage, resolved_version)))
         return x
 
     def reset_state() -> None:
@@ -215,7 +232,7 @@ def make_player(
         builder = legacy_state_observation if embed_states else build_obs
     else:
         builder = state_observation if embed_states else bc_observation
-    unclipped = geometry or saved.get("mirror", False)
+    unclipped = geometry or platforms or saved.get("mirror", False)
     if unclipped or motion_vocab is not None:
 
         def build_extended(frame: dict, player_id: int) -> np.ndarray:
@@ -233,32 +250,48 @@ def make_player(
 
 
 def _load_player(
-    checkpoint: Path,
+    checkpoint: str | Path,
     temperature: float,
     seed: int,
     *,
     stage: str | None = None,
     opponent: str = "lloyd",
     fighter: str | None = None,
+    game_version: str | None = None,
+    registry_path: str | Path | None = None,
 ):
     if not np.isfinite(temperature) or temperature < 0:
         raise ValueError("Temperature must be finite and nonnegative")
-    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    model, context, stage = restore_model(saved, stage, opponent, fighter)
-    return make_player(saved, model, context, stage, temperature, seed)
+    ckpt_path, _ = resolve_checkpoint(checkpoint, registry_path=registry_path)
+    saved = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    model, context, stage = restore_model(
+        saved, stage, opponent, fighter, game_version=game_version
+    )
+    return make_player(
+        saved, model, context, stage, temperature, seed, game_version=game_version
+    )
 
 
 def load_policy(
-    checkpoint: Path,
+    checkpoint: str | Path,
     temperature: float = 0.0,
     seed: int = 0,
     *,
     stage: str | None = None,
     opponent: str = "lloyd",
     fighter: str | None = None,
+    game_version: str | None = None,
+    registry_path: str | Path | None = None,
 ):
     policy, stage, _ = _load_player(
-        checkpoint, temperature, seed, stage=stage, opponent=opponent, fighter=fighter
+        checkpoint,
+        temperature,
+        seed,
+        stage=stage,
+        opponent=opponent,
+        fighter=fighter,
+        game_version=game_version,
+        registry_path=registry_path,
     )
     return policy, stage
 
@@ -269,11 +302,15 @@ def load_bot(
     opponent: str = "marth",
     stage: str | None = None,
     fighter: str | None = None,
+    game_version: str | None = None,
     temperature: float = 1.0,
     seed: int = 0,
+    costume: int | None = None,
+    tag: str | None = None,
+    registry_path: str | Path | None = None,
 ) -> PolicyBot:
-    """Load a trained BC/RL checkpoint directly as a ready-to-play ``PolicyBot``."""
-    ckpt_path = Path(checkpoint)
+    """Load a trained BC/RL checkpoint (by registry ID, ``fighter:latest``, or path) as a ``PolicyBot``."""
+    ckpt_path, record = resolve_checkpoint(checkpoint, registry_path=registry_path)
     saved = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     resolved_fighter = fighter or checkpoint_fighters(saved)[0]
     predict, _, builder = _load_player(
@@ -283,5 +320,24 @@ def load_bot(
         stage=stage,
         opponent=opponent,
         fighter=resolved_fighter,
+        game_version=game_version,
+        registry_path=registry_path,
     )
-    return PolicyBot(resolved_fighter, predict, name=ckpt_path.stem, observation_builder=builder)
+    if record is not None:
+        bot_name = record.id
+        default_tag = record.tag
+        default_costume = record.costume
+    else:
+        bot_name = ckpt_path.stem
+        default_tag, default_costume = fallback_signature(ckpt_path.stem)
+    resolved_costume = default_costume if costume is None else costume
+    resolved_tag = default_tag if tag is None else tag
+    return PolicyBot(
+        resolved_fighter,
+        predict,
+        name=bot_name,
+        observation_builder=builder,
+        costume=resolved_costume,
+        tag=resolved_tag,
+        auto_costume=(costume is None),
+    )

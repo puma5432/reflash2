@@ -14,9 +14,18 @@ Policy = Callable[[np.ndarray], int | np.integer]
 class PolicyBot(Bot):
     """Run a policy that returns a native control mask without START."""
 
-    def __init__(self, character: CharLike = None, policy: Policy | None = None, name: str = "policy",
-                 *, observation_builder: Callable[[dict, int], np.ndarray] = build_obs) -> None:
-        super().__init__(character)
+    def __init__(
+        self,
+        character: CharLike = None,
+        policy: Policy | None = None,
+        name: str = "policy",
+        *,
+        observation_builder: Callable[[dict, int], np.ndarray] = build_obs,
+        costume: int | None = None,
+        tag: str | None = None,
+        auto_costume: bool = False,
+    ) -> None:
+        super().__init__(character, costume=costume, tag=tag, auto_costume=auto_costume)
         if policy is None:
             raise ValueError("PolicyBot requires a policy=")
         self._policy, self.name = policy, name

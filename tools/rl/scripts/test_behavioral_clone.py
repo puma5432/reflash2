@@ -1050,3 +1050,353 @@ def test_lazy_window_store_matches_eager_sequence_windows():
     assert torch.equal(got_valid, exp_valid)
     assert torch.equal(got_y, exp_y)
     torch.testing.assert_close(got_x, exp_x, rtol=1e-3, atol=1e-3)
+
+    padded_x, padded_y, padded_valid = store.fetch(torch.tensor([0, 2]), pad_to=8)
+    assert padded_x.shape == (8, 80, got_x.shape[-1])
+    assert padded_y.shape == (8, 80, got_y.shape[-1])
+    assert padded_valid.shape == (8, 80)
+    assert torch.equal(padded_x[:2], got_x[[0, 2]])
+    assert torch.equal(padded_valid[:2], got_valid[[0, 2]])
+    assert not padded_valid[2:].any()
+
+
+def test_mps_constant_batch_padding_and_inplace_dataset_pop(tmp_path):
+    g = torch.Generator().manual_seed(11)
+
+    def make_pair(n: int) -> tuple[torch.Tensor, torch.Tensor, np.ndarray, str]:
+        x = torch.randn((n, len(bc.STATE_FEATURES)), generator=g)
+        x[:, -2:] = torch.randint(0, 10, (n, 2), generator=g).float()
+        y = (torch.rand((n, len(bc.BITS)), generator=g) > 0.7).float()
+        prev = (torch.rand((n, len(bc.BITS)), generator=g) > 0.7).numpy()
+        return x, y, prev, "battlefield"
+
+    # Varying lengths (95, 170, 50) ensure recurrent_batches shrinks active lanes across steps.
+    seqs = [make_pair(95), make_pair(170), make_pair(50)]
+    holdout = make_pair(40)
+
+    train_list_cpu = [(x.clone(), y.clone(), pr.copy(), st) for x, y, pr, st in seqs]
+    torch.manual_seed(99)
+    cpu_cp = tmp_path / "cpu.pt"
+    bc.train_gru(
+        train_list_cpu,
+        holdout,
+        ["a.ssfrec", "b.ssfrec", "c.ssfrec"],
+        "h.ssfrec",
+        cpu_cp,
+        2,
+        tx_like=True,
+        lstm_head=True,
+        autoregressive=True,
+        stateful=True,
+        geometry=True,
+        hidden_size=32,
+        layers=1,
+        batch_size=8,
+        device=torch.device("cpu"),
+    )
+    assert train_list_cpu == []
+
+    if torch.backends.mps.is_available():
+        train_list_mps = [(x.clone(), y.clone(), pr.copy(), st) for x, y, pr, st in seqs]
+        torch.manual_seed(99)
+        mps_cp = tmp_path / "mps.pt"
+        bc.train_gru(
+            train_list_mps,
+            holdout,
+            ["a.ssfrec", "b.ssfrec", "c.ssfrec"],
+            "h.ssfrec",
+            mps_cp,
+            2,
+            tx_like=True,
+            lstm_head=True,
+            autoregressive=True,
+            stateful=True,
+            geometry=True,
+            hidden_size=32,
+            layers=1,
+            batch_size=8,
+            device=torch.device("mps"),
+        )
+        assert train_list_mps == []
+        cpu_saved = torch.load(cpu_cp, map_location="cpu", weights_only=True)
+        mps_saved = torch.load(mps_cp, map_location="cpu", weights_only=True)
+        assert mps_saved["holdout_bce"] == pytest.approx(cpu_saved["holdout_bce"], rel=1e-3, abs=1e-4)
+
+
+def test_platform_features_version_context_and_motion_vocab_init_transfer(tmp_path):
+    # 1) Platform geometry: Battlefield top platform [-62.5, 67.1] at y=-48.5 vs Final Destination (none).
+    obs = torch.zeros((2, bc.OBS_DIM), dtype=torch.float32)
+    obs[0, bc.FEATURE_NAMES.index("me_x")] = 0.0 / 400.0
+    obs[0, bc.FEATURE_NAMES.index("me_y")] = -48.5 / 400.0
+    obs[0, bc.FEATURE_NAMES.index("opp_x")] = -300.0 / 400.0
+    obs[0, bc.FEATURE_NAMES.index("opp_y")] = 43.8 / 400.0
+
+    fd_plat = bc.platform_features(obs, "finaldestination")
+    assert fd_plat.shape == (2, bc.PLATFORM_DIM)
+    assert torch.count_nonzero(fd_plat) == 0
+
+    bf_plat = bc.platform_features(obs, "battlefield")
+    assert bf_plat.shape == (2, bc.PLATFORM_DIM)
+    # Row 0 me is centered on top platform: has_plat=1, dl>0, dr>0, dy==0, aligned==1.
+    assert bf_plat[0, 0].item() == 1.0
+    assert bf_plat[0, 1].item() == pytest.approx(62.5 / 400.0, abs=1e-5)
+    assert bf_plat[0, 2].item() == pytest.approx(67.1 / 400.0, abs=1e-5)
+    assert bf_plat[0, 3].item() == pytest.approx(0.0, abs=1e-5)
+    assert bf_plat[0, 4].item() == 1.0
+    # Row 0 opp at x=-300 is outside left platform [-189.2, -58.9]: dl<0, aligned==0.
+    assert bf_plat[0, 5].item() == 1.0
+    assert bf_plat[0, 6].item() < 0.0
+    assert bf_plat[0, 9].item() == 0.0
+
+    # Version-aware Dracula's Castle ledges & platforms.
+    assert bc.stage_ledges("draculascastle", "hayven-1.6") == (-277.75, 277.8, 0.15)
+    assert bc.stage_ledges("draculascastle", "1.4.0.1") == (-47.25, 528.95, 20.6)
+    assert bc.stage_platforms("draculascastle", "1.3.1.2")[0][2] == pytest.approx(-62.1)
+
+    # 2) Top-K capped motion_vocab & semantic motion_embedding transfer across --init-from.
+    capped = bc.fit_motion_vocab({"fair": 50, "nair": 30, "taunt": 2, "": 100}, max_vocab=3)
+    assert capped == {"": 1, "fair": 2, "nair": 3}
+    assert bc.motion_ids(["", "fair", "taunt", "unseen"], capped, False) == [1, 2, 0, 0]
+
+    def make_move_pair(stage: str, move_id: int) -> tuple[torch.Tensor, torch.Tensor, np.ndarray, str]:
+        x = torch.zeros((20, len(bc.MOVE_FEATURES)), dtype=torch.float32)
+        x[:, -6:-2] = float(move_id)
+        y = torch.zeros((20, len(bc.BITS)), dtype=torch.float32)
+        return x, y, np.zeros((20, len(bc.BITS)), dtype=bool), stage
+
+    univ_cp = tmp_path / "universal.pt"
+    univ_vocab = {"": 1, "fair": 2, "zair": 3}
+    p_peach = make_move_pair("battlefield", 2)
+    p_marth = make_move_pair("dreamland", 3)
+    bc.train_gru(
+        [p_peach, p_marth],
+        make_move_pair("battlefield", 2),
+        ["p1.ssfrec", "p2.ssfrec"],
+        "hold.ssfrec",
+        univ_cp,
+        1,
+        opponents=["fox", "falco"],
+        fighters=["peach", "marth"],
+        versions=["1.3.1.2", "hayven-1.6"],
+        holdout_version="1.4.0.1",
+        version_context=True,
+        geometry=True,
+        platforms=True,
+        fixed_settings=True,
+        tx_like=True,
+        lstm_head=True,
+        motion_vocab=univ_vocab,
+        hidden_size=32,
+        layers=1,
+        validation_match=("peach", "fox"),
+    )
+    # Stamp a distinctive sentinel vector onto 'zair' (row 3 in universal_cp) with lr tiny on specialist fine-tune.
+    univ_payload = torch.load(univ_cp, weights_only=True)
+    assert univ_payload["platforms"] is True
+    assert univ_payload["game_version"] == "1.4.0.1"
+    assert univ_payload["match_vocab"]["versions"] == ["1.3.1.2", "hayven-1.6"]
+    sentinel = torch.linspace(10.0, 25.0, bc.EMBED_DIM)
+    univ_payload["weights"]["motion_embedding.weight"][3] = sentinel
+    torch.save(univ_payload, univ_cp)
+
+    # Specialist Samus checkpoint where 'zair' is ID 2 instead of ID 3 and adds version 1.4.0.1.
+    spec_cp = tmp_path / "samus_spec.pt"
+    spec_vocab = {"": 1, "zair": 2}
+    # Use unused ID 1 ('') in training inputs so row 2 ('zair') receives zero gradient and stays exact!
+    bc.train_gru(
+        [make_move_pair("battlefield", 1)],
+        make_move_pair("battlefield", 1),
+        ["s1.ssfrec"],
+        "shold.ssfrec",
+        spec_cp,
+        1,
+        opponents=["sheik"],
+        primary_fighter="samus",
+        validation_match=("samus", "sheik"),
+        versions=["1.4.0.1"],
+        holdout_version="1.4.0.1",
+        version_context=True,
+        geometry=True,
+        platforms=True,
+        fixed_settings=True,
+        tx_like=True,
+        lstm_head=True,
+        motion_vocab=spec_vocab,
+        hidden_size=32,
+        layers=1,
+        init_from=univ_cp,
+        lr=1e-8,
+    )
+    spec_saved = torch.load(spec_cp, weights_only=True)
+    assert spec_saved["fighters"] == ["samus"]
+    assert spec_saved["match_vocab"]["versions"] == ["1.3.1.2", "1.4.0.1", "hayven-1.6"]
+    assert spec_saved["match_vocab"]["fighters"] == ["marth", "peach"]
+    torch.testing.assert_close(spec_saved["weights"]["motion_embedding.weight"][2], sentinel, atol=1e-5, rtol=1e-5)
+
+    bot = bc.load_bot(spec_cp, opponent="sheik", stage="battlefield", game_version="1.4.0.1", temperature=0.0)
+    frame = {
+        "frame": 1,
+        "paused": 0,
+        "chars": [
+            {"id": 1, "x": 0.0, "y": -48.5, "nxs": 0.0, "nys": 0.0, "facing": 1, "damage": 0.0, "stocks": 4,
+             "ground": 1, "jumpCount": 0, "shieldPower": 100.0, "shielding": 0, "hitstun": 0, "atkFrame": 0,
+             "atkExec": 0.0, "hanging": 0, "dead": 0, "controls": 0, "state": 0,
+             "animation": "stand", "move": "", "frameNum": 3},
+            {"id": 2, "x": 80.0, "y": 43.8, "nxs": 0.0, "nys": 0.0, "facing": 0, "damage": 12.0, "stocks": 4,
+             "ground": 1, "jumpCount": 0, "shieldPower": 100.0, "shielding": 0, "hitstun": 0, "atkFrame": 0,
+             "atkExec": 0.0, "hanging": 0, "dead": 0, "controls": 0, "state": 5,
+             "animation": "zair", "move": "zair", "frameNum": 7},
+        ],
+    }
+    assert isinstance(bot.act(frame, 1), int)
+
+
+def test_mmap_shards_and_manifest_cli_end_to_end(tmp_path):
+    import json
+    from pathlib import Path
+    import zipfile
+
+    rng = np.random.default_rng(123)
+    raw_bool = rng.integers(0, 2, size=(97, len(bc.BITS)), dtype=np.int8).astype(bool)
+    packed = bc.pack_bool_bits(raw_bool)
+    assert packed.dtype == np.uint32 and packed.shape == (97,)
+    assert np.array_equal(bc.unpack_bool_bits(packed, len(bc.BITS)), raw_bool)
+
+    replays_dir = Path(__file__).resolve().parents[3] / "notebooks" / "data" / "toy"
+    sample_files = sorted(replays_dir.glob("*.ssfrec"))[:2]
+    if len(sample_files) < 2:
+        pytest.skip("Expected at least two toy .ssfrec files")
+    r_train, r_hold = sample_files[0], sample_files[1]
+    rep_t = bc.SSFRec.from_path(r_train)
+    rep_h = bc.SSFRec.from_path(r_hold)
+    t_matches = bc.fighter_matches(rep_t, r_train, ("all",))
+    h_matches = bc.fighter_matches(rep_h, r_hold, ("all",))
+    t_slot, t_fighter, _ = t_matches[0]
+    h_slot, h_fighter, _ = h_matches[0]
+
+    cache = tmp_path / "cache"
+    ver_sub = cache / f"v{bc.CACHE_VERSION}-states-unclipped"
+    ver_sub.mkdir(parents=True)
+
+    for path, rep, m_list in ((r_train, rep_t, t_matches), (r_hold, rep_h, h_matches)):
+        n = rep.frame_count - 1
+        x = torch.zeros((n, len(bc.STATE_FEATURES)), dtype=torch.float32)
+        y = torch.zeros((n, len(bc.BITS)), dtype=torch.bool)
+        prev = np.zeros((n, len(bc.BITS)), dtype=bool)
+        digest = bc.sha256(path.read_bytes()).hexdigest()
+        for slot, f_name, _ in m_list:
+            bc.save_capture(ver_sub / f"{digest}-p{slot + 1}.npz", (x, y, prev, str(rep.match_settings.stage)))
+            if f_name == "marth":
+                bc.save_capture(ver_sub / f"{digest}.npz", (x, y, prev, str(rep.match_settings.stage)))
+
+    # Export a --colab-zip --sharded archive, extract it, and train via --manifest with 1 positional arg!
+    zip_out = tmp_path / "sharded-export.zip"
+    bc.main([
+        "train", str(r_train), str(r_hold), str(zip_out),
+        "--fighter", f"{t_fighter},{h_fighter}",
+        "--mixed-opponents", "--match-context", "--version-context",
+        "--embed-states", "--geometry", "--platforms", "--fixed-settings",
+        "--stateful", "--tx-like", "--lstm-head",
+        "--hidden-size", "32", "--layers", "1",
+        "--cache-dir", str(cache), "--cache-only",
+        "--colab-zip", "--sharded",
+    ])
+    work = tmp_path / "extracted"
+    with zipfile.ZipFile(zip_out) as zf:
+        zf.extractall(work)
+    manifest = json.loads((work / "training.json").read_text())
+    assert manifest["shards"] == "shards"
+    assert "--platforms" in manifest["flags"]
+    assert "--version-context" in manifest["flags"]
+
+    trained_cp = tmp_path / "from_manifest.pt"
+    bc.main([
+        "train", str(trained_cp),
+        "--manifest", str(work / "training.json"),
+        "--gru-epochs", "1",
+        "--batch-size", "4",
+        "--device", "cpu",
+    ])
+    saved = torch.load(trained_cp, weights_only=True)
+    assert saved["platforms"] is True
+    assert "versions" in saved["match_vocab"]
+
+
+def test_model_registry_registration_selectors_and_bot_appearance(tmp_path):
+    from pathlib import Path
+
+    reg_file = tmp_path / "models" / "registry.json"
+
+    def write_dummy_ckpt(name: str, seed_val: int, bce: float) -> Path:
+        torch.manual_seed(seed_val)
+        m = bc.GRUPolicy(
+            True,
+            fixed_settings=True,
+            geometry=True,
+            platforms=True,
+            tx_like=True,
+            hidden_size=16,
+            layers=1,
+            context_dim=3,
+        )
+        p = tmp_path / name
+        torch.save(
+            dict(
+                architecture="tx_like",
+                epochs=5,
+                weights=m.state_dict(),
+                holdout_bce=bce,
+                hidden_size=16,
+                layers=1,
+                autoregressive=False,
+                residual_head=False,
+                lstm_head=False,
+                match_vocab={"stages": ["battlefield"], "opponents": ["fox"], "versions": ["1.4.0.1"]},
+                features=bc.STATE_FEATURES,
+                bits=bc.GAME_BITS.tolist(),
+                stage="battlefield",
+                settings_mask=0,
+                geometry=True,
+                platforms=True,
+                train_replays=["a.ssfrec", "b.ssfrec"],
+                holdout_replay="h.ssfrec",
+            ),
+            p,
+        )
+        return p
+
+    c1 = write_dummy_ckpt("raw1.pt", 1, 0.060)
+    c2 = write_dummy_ckpt("raw2.pt", 2, 0.048)
+
+    r1 = bc.register_model(c1, slug="v2-first", notes="first run", registry_path=reg_file)
+    assert r1.id == "marth-bc001" and r1.tag == "BC001" and r1.costume == 0
+    assert (tmp_path / "models" / "bc" / "marth-bc001-v2-first.pt").is_file()
+
+    # Duplicate SHA-256 is rejected so accidental re-uploads cannot pollute versions!
+    with pytest.raises(ValueError, match="identical SHA-256"):
+        bc.register_model(c1, slug="dup", registry_path=reg_file)
+
+    r2 = bc.register_model(c2, slug="v2-second", parent="marth-bc001", registry_path=reg_file)
+    assert r2.id == "marth-bc002" and r2.tag == "BC002" and r2.costume == 1
+
+    rows = bc.list_models("marth", print_table=False, registry_path=reg_file)
+    assert [r.id for r in rows] == ["marth-bc001", "marth-bc002"]
+
+    _, rec_latest = bc.resolve_checkpoint("marth:latest", registry_path=reg_file)
+    _, rec_best = bc.resolve_checkpoint("marth:best", registry_path=reg_file)
+    _, rec_tag = bc.resolve_checkpoint("BC001", registry_path=reg_file)
+    assert rec_latest is not None and rec_latest.id == "marth-bc002"
+    assert rec_best is not None and rec_best.id == "marth-bc002"
+    assert rec_tag is not None and rec_tag.id == "marth-bc001"
+
+    bot = bc.load_bot("marth-bc002", opponent="fox", stage="battlefield", registry_path=reg_file)
+    assert bot.name == "marth-bc002"
+    assert bot.tag == "BC002"
+    assert bot.costume == 1
+    assert "tag=BC002" in bot.describe() and "costume=1" in bot.describe()
+
+    bot_override = bc.load_bot("marth-bc002", costume=4, tag="CUSTOM", registry_path=reg_file)
+    assert bot_override.costume == 4 and bot_override.tag == "CUSTOM"
+
+
+

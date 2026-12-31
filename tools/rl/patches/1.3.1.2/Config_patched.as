@@ -1309,7 +1309,13 @@ package com.mcleodgaming.ssf2
             var _loc4_:Character = _loc2_[_loc3_];
             if(_loc4_)
             {
-               _loc1_.push({"id":_loc4_.ID,"name":_loc4_.DisplayName});
+               _loc1_.push({
+                  "id":_loc4_.ID,
+                  "name":_loc4_.DisplayName,
+                  "costume":_loc4_.CostumeID,
+                  "costumeName":_loc4_.CostumeName,
+                  "tag":Boolean(_loc4_.getPlayerSettings()) && Boolean(_loc4_.getPlayerSettings().name) ? String(_loc4_.getPlayerSettings().name) : null
+               });
             }
             _loc3_++;
          }
@@ -1400,6 +1406,8 @@ package com.mcleodgaming.ssf2
                obj.ground = Boolean(ch.CollisionObj) && Boolean(ch.CollisionObj.ground) ? 1 : 0;
                obj.dead = ch.Dead ? 1 : 0;
                obj.cpu = ch.CpuAI ? 1 : 0;
+               obj.costume = ch.CostumeID;
+               obj.tag = Boolean(ch.getPlayerSettings()) && Boolean(ch.getPlayerSettings().name) ? String(ch.getPlayerSettings().name) : null;
                obj.jumpCount = ch.JumpCount;
                obj.maxJump = ch.MaxJump;
                obj.shieldPower = ch.ShieldPower;
@@ -1783,6 +1791,8 @@ package com.mcleodgaming.ssf2
          {
             var stageID:String = cfg.stage || "finaldestination";
             var chars:Array = cfg.characters is Array && cfg.characters.length >= 2 ? cfg.characters : ["marth","sandbag"];
+            var costumes:Array = cfg.costumes is Array ? cfg.costumes : null;
+            var names:Array = cfg.names is Array ? cfg.names : null;
             var lives:int = cfg.lives is Number ? int(cfg.lives) : 99;
             var cpuLevel:int = cfg.cpuLevel is Number ? int(cfg.cpuLevel) : 9;
 
@@ -1811,6 +1821,14 @@ package com.mcleodgaming.ssf2
                ps.exist = true;
                ps.character = String(chars[i]);
                ps.lives = lives;
+               if(Boolean(costumes) && i < costumes.length && costumes[i] is Number)
+               {
+                  ps.costume = int(costumes[i]);
+               }
+               if(Boolean(names) && i < names.length && names[i] != null && String(names[i]).length > 0)
+               {
+                  ps.name = String(names[i]);
+               }
                if(i > 0)
                {
                   ps.human = false;
@@ -1836,6 +1854,29 @@ package com.mcleodgaming.ssf2
             }
             ResourceManager.load({"oncomplete":function(...args):void
             {
+               var ci:int = 0;
+               while(ci < game.PlayerSettings.length)
+               {
+                  var cps:PlayerSetting = game.PlayerSettings[ci];
+                  if(Boolean(cps) && Boolean(cps.exist) && cps.costume >= 0 && cps.character != null && cps.character != "random")
+                  {
+                     try
+                     {
+                        if("getCostumeCount" in ResourceManager)
+                        {
+                           var altTotal:int = int(ResourceManager["getCostumeCount"](cps.character)) - 1;
+                           if(altTotal > 0 && cps.costume >= altTotal)
+                           {
+                              cps.costume = cps.costume % altTotal;
+                           }
+                        }
+                     }
+                     catch(eCost:Error)
+                     {
+                     }
+                  }
+                  ci++;
+               }
                MenuController.disposeAllMenus();
                GameController.startMatch(game);
             }});
