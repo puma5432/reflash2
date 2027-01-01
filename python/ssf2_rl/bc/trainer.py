@@ -511,18 +511,18 @@ def train_gru(
     def snapshot(epoch: int) -> None:
         if save_latest or resume is not None:
             temp = latest_path.with_suffix(latest_path.suffix + ".tmp")
-            torch.save(
-                dict(
-                    signature=signature,
-                    epoch=epoch,
-                    weights=model.state_dict(),
-                    optimizer=optimizer.state_dict(),
-                    rng=torch.get_rng_state(),
-                    scaler=scaler.state_dict() if scaler else None,
-                    best_loss=best_loss,
-                ),
-                temp,
+            snap = dict(
+                signature=signature,
+                epoch=epoch,
+                weights=model.state_dict(),
+                optimizer=optimizer.state_dict(),
+                rng=torch.get_rng_state(),
+                scaler=scaler.state_dict() if scaler else None,
+                best_loss=best_loss,
+                settings_mask=profile,
+                stage=holdout[3],
             )
+            torch.save(snap, temp)
             temp.replace(latest_path)
 
     saved_fighters = (

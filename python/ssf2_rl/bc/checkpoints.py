@@ -45,7 +45,69 @@ from .models import GRUPolicy, choose, make_model
 from .registry import fallback_signature, resolve_checkpoint
 
 
+def coerce_checkpoint_payload(saved: dict) -> dict:
+    """Convert a resumable ``.latest.pt`` snapshot into a playable inference checkpoint dict if needed."""
+    if "features" in saved or "signature" not in saved or "weights" not in saved:
+        return saved
+    sig = saved["signature"]
+    obs_dim_hint = len(sig.get("observation_mask") or ())
+    is_v1 = obs_dim_hint == LEGACY_OBS_DIM
+    move_vocab = sig.get("motions")
+    if move_vocab:
+        feats = LEGACY_MOVE_FEATURES if is_v1 else MOVE_FEATURES
+    elif sig.get("embed_states"):
+        feats = LEGACY_STATE_FEATURES if is_v1 else STATE_FEATURES
+    else:
+        feats = LEGACY_FEATURE_NAMES if is_v1 else FEATURE_NAMES
+    fixed = bool(sig.get("fixed_settings"))
+    profile = saved.get("settings_mask", 0 if fixed else None)
+    vocab = sig.get("vocab")
+    stages = (vocab or {}).get("stages") or []
+    stage = saved.get("stage") or ("battlefield" if "battlefield" in stages else (stages[0] if stages else "battlefield"))
+    best_loss = saved.get("best_loss")
+    bce = float(best_loss) if isinstance(best_loss, (int, float)) and np.isfinite(best_loss) else None
+    payload: dict = {
+        "architecture": sig["architecture"],
+        "epochs": saved.get("epoch"),
+        "weights": saved["weights"],
+        "holdout_bce": bce,
+        "hidden_size": sig.get("hidden_size", 256),
+        "layers": sig.get("layers", 2),
+        "autoregressive": sig.get("autoregressive", False),
+        "residual_head": sig.get("residual_head", False),
+        "match_vocab": vocab,
+        "lstm_head": sig.get("lstm_head", False),
+        "mirror_stages": sig.get("mirror_stages", []),
+        "features": feats,
+        "motion_vocab": move_vocab,
+        "bits": (GAME_BITS if fixed else BITS).tolist(),
+        "stage": stage,
+        "settings_mask": profile,
+        "stateful": sig.get("stateful", False),
+        "mirror": sig.get("mirror", False),
+        "geometry": sig.get("geometry", False),
+        "train_replays": sig.get("names", []),
+        "holdout_replay": sig.get("holdout", ""),
+        "observation_mask": sig.get("observation_mask"),
+    }
+    if sig.get("platforms"):
+        payload["platforms"] = True
+    if sig.get("embed_dim", EMBED_DIM) != EMBED_DIM:
+        payload["embed_dim"] = sig["embed_dim"]
+    sig_fighters = sig.get("fighters")
+    primary = sig.get("primary_fighter", "marth")
+    if sig_fighters is not None:
+        payload["fighters"] = sorted(set(sig_fighters))
+    elif primary != "marth":
+        payload["fighters"] = [primary]
+    holdout_ver = sig.get("holdout_version")
+    if holdout_ver is not None and (sig.get("version_context") or (vocab and "versions" in vocab)):
+        payload["game_version"] = holdout_ver
+    return payload
+
+
 def checkpoint_fighters(saved: dict) -> list[str]:
+    saved = coerce_checkpoint_payload(saved)
     if saved.get("fighters"):
         return list(saved["fighters"])
     vocab_fighters = (saved.get("match_vocab") or {}).get("fighters")
@@ -64,6 +126,7 @@ def restore_model(
     *,
     game_version: str | None = None,
 ):
+    saved = coerce_checkpoint_payload(saved)
     saved_features = saved["features"]
     is_legacy_v1 = saved_features in (
         LEGACY_FEATURE_NAMES,
@@ -157,6 +220,7 @@ def make_player(
     trajectory: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     game_version: str | None = None,
 ):
+    saved = coerce_checkpoint_payload(saved)
     profile = saved.get("settings_mask")
     fixed = profile is not None
     output_bits = np.asarray(saved["bits"], dtype=np.int64)

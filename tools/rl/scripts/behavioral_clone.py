@@ -1209,8 +1209,10 @@ def play(
     costume: int | None = None,
     tag: str | None = None,
 ) -> None:
+    from ssf2_rl.bc.checkpoints import coerce_checkpoint_payload
+
     ckpt_path, _ = resolve_checkpoint(checkpoint)
-    saved = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    saved = coerce_checkpoint_payload(torch.load(ckpt_path, map_location="cpu", weights_only=True))
     resolved_fighter = fighter or checkpoint_fighters(saved)[0]
     resolved_stage = stage if stage is not None else saved["stage"]
     bot = load_bot(

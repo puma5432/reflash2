@@ -1398,6 +1398,53 @@ def test_model_registry_registration_selectors_and_bot_appearance(tmp_path):
     bot_override = bc.load_bot("marth-bc002", costume=4, tag="CUSTOM", registry_path=reg_file)
     assert bot_override.costume == 4 and bot_override.tag == "CUSTOM"
 
+    # Unregistered file stems in models/bc/ AND resumable .latest.pt snapshots both resolve & load cleanly.
+    latest_snap = tmp_path / "models" / "bc" / "marth-bc004-v2-move-embeddings.pt"
+    torch.manual_seed(9)
+    m_snap = bc.GRUPolicy(
+        True,
+        fixed_settings=True,
+        geometry=True,
+        platforms=True,
+        tx_like=True,
+        hidden_size=16,
+        layers=1,
+        context_dim=3,
+    )
+    torch.save(
+        dict(
+            signature=dict(
+                architecture="tx_like",
+                hidden_size=16,
+                layers=1,
+                fixed_settings=True,
+                embed_states=True,
+                geometry=True,
+                platforms=True,
+                vocab={"stages": ["battlefield"], "opponents": ["fox"], "versions": ["1.4.0.1"]},
+                names=["a.ssfrec"],
+                holdout="h.ssfrec",
+                holdout_version="1.4.0.1",
+                version_context=True,
+            ),
+            epoch=12,
+            weights=m_snap.state_dict(),
+            optimizer={},
+            rng=torch.get_rng_state(),
+            scaler=None,
+            best_loss=0.055,
+        ),
+        latest_snap,
+    )
+    bot_from_stem = bc.load_bot(
+        "marth-bc004-v2-move-embeddings",
+        opponent="fox",
+        stage="battlefield",
+        registry_path=reg_file,
+    )
+    assert bot_from_stem.character == "marth"
+    assert bot_from_stem.tag == "BC004"
+
 
 def test_stream_packed_recurrent_batches_and_vectorized_transform_batch(tmp_path, monkeypatch):
     from ssf2_rl.bc import LazyWindowStore

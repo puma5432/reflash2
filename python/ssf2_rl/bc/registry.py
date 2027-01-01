@@ -71,8 +71,9 @@ def _checkpoint_fighters_raw(saved: dict[str, Any]) -> list[str]:
 
 def summarize_checkpoint(saved: dict[str, Any]) -> dict[str, Any]:
     """Extract human-readable architecture, feature schema, and metrics from a saved .pt dict."""
-    if "signature" in saved and "weights" in saved and "features" not in saved:
-        raise ValueError("Cannot register a resumable .latest.pt snapshot; register the .best.pt or final .pt model")
+    from .checkpoints import coerce_checkpoint_payload
+
+    saved = coerce_checkpoint_payload(saved)
     if "weights" not in saved or "features" not in saved or "bits" not in saved:
         raise ValueError("Expected a trained SSF2 policy checkpoint with 'weights', 'features', and 'bits'")
 
@@ -355,6 +356,19 @@ def resolve_checkpoint(
 
     # 3) Filesystem path (also match back to registry by canonical path or SHA-256 so tag & costume auto-attach!).
     path = Path(spec).expanduser()
+    if not path.is_file():
+        models_root = reg_file.parent
+        for candidate in (
+            models_root / "bc" / raw,
+            models_root / "bc" / f"{raw}.pt",
+            models_root / "rl" / raw,
+            models_root / "rl" / f"{raw}.pt",
+            models_root / raw,
+            models_root / f"{raw}.pt",
+        ):
+            if candidate.is_file():
+                path = candidate
+                break
     if not path.is_file():
         if isinstance(spec, Path) or raw.endswith(".pt") or "/" in raw or "\\" in raw:
             return path, None
