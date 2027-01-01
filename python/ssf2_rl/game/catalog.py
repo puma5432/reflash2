@@ -17,10 +17,6 @@ def _data_ids(subdir: str) -> frozenset[str]:
     return frozenset(path.stem for path in directory.glob("*.ssf"))
 
 
-STAGES = _data_ids("stage") | {RANDOM}
-CHARACTERS = _data_ids("character") | {RANDOM}
-
-
 class Character(str, Enum):
     BandanaDee = "bandanadee"; BlackMage = "blackmage"; Bomberman = "bomberman"
     Bowser = "bowser"; CaptainFalcon = "captainfalcon"; ChibiRobo = "chibirobo"
@@ -31,16 +27,20 @@ class Character(str, Enum):
     Mario = "mario"; Marth = "marth"; MegaMan = "megaman"; MetaKnight = "metaknight"
     Naruto = "naruto"; Ness = "ness"; PacMan = "pacman"; Peach = "peach"; Pichu = "pichu"
     Pikachu = "pikachu"; Pit = "pit"; Rayman = "rayman"; Ryu = "ryu"; Samus = "samus"
-    Sandbag = "sandbag"; Simon = "simon"; Sonic = "sonic"; Sora = "sora"; Tails = "tails"
-    Waluigi = "waluigi"; Wario = "wario"; Yoshi = "yoshi"; ZeroSuitSamus = "zamus"
-    Zelda = "zelda"; Random = RANDOM
+    Sandbag = "sandbag"; Sheik = "sheik"; Simon = "simon"; Sonic = "sonic"; Sora = "sora"
+    Tails = "tails"; Waluigi = "waluigi"; Wario = "wario"; Yoshi = "yoshi"
+    ZeroSuitSamus = "zamus"; Zelda = "zelda"; Random = RANDOM
 
 
 class Stage(str, Enum):
     Battlefield = "battlefield"; MMBattlefield = "battlefield2"; FinalDestination = "finaldestination"
     WaitingRoom = "waitingroom"; YoshisStory = "yoshisstory"; Warioware = "warioware"
     PokemonColosseum = "pokemoncolosseum"; DreamLand = "dreamland"; RainbowRoute = "rainbowroute"
-    TowerOfSalvation = "towerofsalvation"; Smashville = "smashville"
+    TowerOfSalvation = "towerofsalvation"; Smashville = "smashville"; DraculasCastle = "draculascastle"
     bf = "battlefield"; bf2 = "battlefield2"; fd = "finaldestination"; wr = "waitingroom"
     ys = "yoshisstory"; ww = "warioware"; pc = "pokemoncolosseum"; dl = "dreamland"
     rr = "rainbowroute"; tos = "towerofsalvation"; sv = "smashville"; Random = RANDOM
+
+
+STAGES = (_data_ids("stage") or frozenset(s.value for s in Stage)) | {RANDOM}
+CHARACTERS = (_data_ids("character") or frozenset(c.value for c in Character)) | {RANDOM}
