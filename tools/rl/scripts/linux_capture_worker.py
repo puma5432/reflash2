@@ -24,6 +24,15 @@ if Path("/app").is_dir():
     sys.path.insert(0, "/app/python")
     sys.path.insert(0, "/app")
 
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("LP_NUM_THREADS", "1")
+
+import torch
+
+torch.set_num_threads(1)
+
 from ssf2_rl import BridgeError, LaunchError, SSF2Env, SSFRec, launch_worker
 from ssf2_rl.bc import LEDGES, PLATFORMS, valid_saved_stream
 from ssf2_rl.game.launcher import port_open

@@ -125,6 +125,10 @@ def _ensure_xvfb() -> None:
     os.environ["DISPLAY"] = ":99"
     os.environ["GDK_BACKEND"] = "x11"
     os.environ["LIBGL_ALWAYS_SOFTWARE"] = "1"
+    os.environ["LP_NUM_THREADS"] = "1"
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
     os.environ["NO_AT_BRIDGE"] = "1"
     sock = Path("/tmp/.X11-unix/X99")
     if _XVFB_PROC is not None and _XVFB_PROC.poll() is None and sock.exists():
@@ -307,10 +311,10 @@ def smoke_test_capture(game_version: str = "1.4.0.1") -> dict[str, object]:
 
 @app.function(
     image=capture_image,
-    cpu=4,
-    memory=8192,
-    timeout=3600,
-    max_containers=40,
+    cpu=2,
+    memory=4096,
+    timeout=14400,
+    max_containers=80,
     retries=modal.Retries(max_retries=2, initial_delay=5.0),
     volumes={"/data": data_vol},
 )
@@ -320,8 +324,9 @@ def capture_shard(job: dict[str, object]) -> dict[str, object]:
     game_version = str(job["game_version"])
     job_tar = Path(str(job["job_tar"]))
     out_tar = Path(str(job["out_tar"]))
+    partial_tar = out_tar.with_name(f"partial_{shard_id}.tar")
     fighter = str(job.get("fighter", "all"))
-    workers = max(1, min(4, int(job.get("workers", 2))))
+    workers = max(1, min(4, int(job.get("workers", 1))))
     recycle_every = int(job.get("recycle_every", 120))
 
     data_vol.reload()
@@ -388,6 +393,31 @@ def capture_shard(job: dict[str, object]) -> dict[str, object]:
             proc = subprocess.Popen(cmd, env=env)
             procs.append((port, proc, res_path))
 
+        def _write_archive(dest_tar: Path) -> int:
+            npz_files = sorted(cache_dir.rglob("*.npz"))
+            if not npz_files:
+                return 0
+            dest_tar.parent.mkdir(parents=True, exist_ok=True)
+            tmp_out = work_dir / dest_tar.name
+            with tarfile.open(tmp_out, "w") as tf:
+                for npz in npz_files:
+                    tf.add(npz, arcname=str(npz.relative_to(cache_dir)))
+            shutil.copyfile(tmp_out, dest_tar)
+            tmp_out.unlink(missing_ok=True)
+            data_vol.commit()
+            return len(npz_files)
+
+        last_ckpt = time.monotonic()
+        last_ckpt_count = 0
+        while any(proc.poll() is None for _, proc, _ in procs):
+            time.sleep(5.0)
+            if time.monotonic() - last_ckpt >= 300.0:
+                cur_count = len(list(cache_dir.rglob("*.npz")))
+                if cur_count > last_ckpt_count:
+                    _write_archive(partial_tar)
+                    last_ckpt_count = cur_count
+                last_ckpt = time.monotonic()
+
         captured_files = 0
         captured_perspectives = 0
         skipped_digests: list[str] = []
@@ -403,26 +433,23 @@ def capture_shard(job: dict[str, object]) -> dict[str, object]:
                 skipped_digests.extend(str(d) for d in data.get("skipped_digests", []))
 
         if failed_ports:
+            _write_archive(partial_tar)
             raise RuntimeError(f"[{shard_id}] Worker subprocess(es) failed on port(s): {failed_ports}")
 
-        npz_files = sorted(cache_dir.rglob("*.npz"))
-        if npz_files:
-            out_tar.parent.mkdir(parents=True, exist_ok=True)
-            tmp_out = work_dir / f"{shard_id}.tar"
-            with tarfile.open(tmp_out, "w") as tf:
-                for npz in npz_files:
-                    tf.add(npz, arcname=str(npz.relative_to(cache_dir)))
-            shutil.copyfile(tmp_out, out_tar)
+        saved_count = _write_archive(out_tar)
+        if partial_tar.is_file():
+            partial_tar.unlink(missing_ok=True)
             data_vol.commit()
+        if saved_count:
             print(
-                f"[{shard_id}] Committed {len(npz_files):,} .npz files -> ssf2-data:{out_tar}",
+                f"[{shard_id}] Committed {saved_count:,} .npz files -> ssf2-data:{out_tar}",
                 flush=True,
             )
 
         return {
             "shard_id": shard_id,
             "captured_files": captured_files,
-            "captured_perspectives": len(npz_files),
+            "captured_perspectives": saved_count,
             "skipped_digests": skipped_digests,
         }
     finally:
@@ -433,14 +460,14 @@ def capture_shard(job: dict[str, object]) -> dict[str, object]:
     image=image,
     cpu=4,
     memory=8192,
-    timeout=21600,
+    timeout=43200,
     volumes={"/data": data_vol},
 )
 def capture_replays(
     fighter: str = "all",
     version_filter: str = "",
-    shard_size: int = 250,
-    workers_per_shard: int = 2,
+    shard_size: int = 60,
+    workers_per_shard: int = 1,
     recycle_every: int = 120,
     max_shards: int = 0,
     replays_archive: str = "/data/replays.tar.gz",
@@ -642,7 +669,7 @@ def capture_replays(
     cpu=4,
     memory=16384,
     ephemeral_disk=524288,
-    timeout=3600,
+    timeout=14400,
     volumes={"/data": data_vol},
 )
 def pack_shards(
@@ -673,7 +700,8 @@ def pack_shards(
     chunk_files = sorted(p for p in chunk_root.glob("*.tar*") if p.is_file()) if chunk_root.is_dir() else []
     if chunk_files:
         for idx, chunk in enumerate(chunk_files, 1):
-            print(f"[{idx}/{len(chunk_files)}] Extracting {chunk.name} -> {cache_dir}...", flush=True)
+            if idx == 1 or idx % 25 == 0 or idx == len(chunk_files):
+                print(f"[{idx}/{len(chunk_files)}] Extracting {chunk.name} -> {cache_dir}...", flush=True)
             _extract_tar(chunk, cache_dir)
     elif Path(loose_cache_dir).is_dir():
         cache_dir = Path(loose_cache_dir)
@@ -682,8 +710,8 @@ def pack_shards(
             f"No chunk archives in {chunk_root} and no loose cache in {loose_cache_dir}"
         )
 
-    out_shards = Path("/data") / shard_subdir
-    out_shards.mkdir(parents=True, exist_ok=True)
+    local_shards = Path("/tmp/packed_shards")
+    shutil.rmtree(local_shards, ignore_errors=True)
     holdout_path = Path(holdout_file)
     if not holdout_path.is_file():
         raise FileNotFoundError(f"Holdout replay missing: {holdout_path}")
@@ -698,7 +726,7 @@ def pack_shards(
         "--cache-dir",
         str(cache_dir),
         "--shard-dir",
-        str(out_shards),
+        str(local_shards),
         "--fighter",
         fighter,
         "--holdout-fighter",
@@ -710,8 +738,30 @@ def pack_shards(
         cmd[idx + 1] = str(max_motion_vocab)
 
     _run_bc(cmd)
+
+    out_shards = Path("/data") / shard_subdir
+    shutil.rmtree(out_shards, ignore_errors=True)
+    out_shards.mkdir(parents=True, exist_ok=True)
+    for item in sorted(local_shards.iterdir()):
+        print(f"Copying {item.name} ({item.stat().st_size / (1024 ** 2):.1f} MB) -> {out_shards}/", flush=True)
+        shutil.copyfile(item, out_shards / item.name)
     data_vol.commit()
     print(f"Committed shards to ssf2-data:/{shard_subdir}", flush=True)
+
+
+def _stage_shards_locally(shard_subdir: str) -> Path:
+    remote_dir = Path("/data") / shard_subdir
+    if not (remote_dir / "meta.json").is_file():
+        raise FileNotFoundError(f"Shards not found at {remote_dir}/meta.json; run pack_shards first")
+    local_dir = Path("/tmp") / f"local_{shard_subdir}"
+    if (local_dir / "meta.json").is_file():
+        return local_dir
+    local_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Staging {remote_dir} -> fast local NVMe {local_dir}...", flush=True)
+    for item in sorted(remote_dir.iterdir()):
+        if item.is_file():
+            shutil.copyfile(item, local_dir / item.name)
+    return local_dir
 
 
 def _log_gpu() -> None:
@@ -751,9 +801,7 @@ def pretrain(
     data_vol.reload()
     ckpt_vol.reload()
 
-    shard_dir = Path("/data") / shard_subdir
-    if not (shard_dir / "meta.json").is_file():
-        raise FileNotFoundError(f"Shards not found at {shard_dir}/meta.json; run pack_shards first")
+    shard_dir = _stage_shards_locally(shard_subdir)
 
     run_dir = Path("/checkpoints") / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -825,9 +873,7 @@ def finetune(
     data_vol.reload()
     ckpt_vol.reload()
 
-    shard_dir = Path("/data") / shard_subdir
-    if not (shard_dir / "meta.json").is_file():
-        raise FileNotFoundError(f"Shards not found at {shard_dir}/meta.json; run pack_shards first")
+    shard_dir = _stage_shards_locally(shard_subdir)
 
     init_path = Path(init_from)
     if not resume and not init_path.is_file():
